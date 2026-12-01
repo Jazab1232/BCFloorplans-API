@@ -364,6 +364,7 @@ class ServiceController extends Controller
             'product_options.*.base_sq_ft' => 'nullable|integer|min:0',
             'product_options.*.increment_duration_mins' => 'nullable|integer|min:0',
             'product_options.*.increment_sq_ft' => 'nullable|integer|min:0',
+            'sync_product_options' => 'sometimes|boolean',
             'sync_add_ons' => 'sometimes|boolean',
             'add_ons' => 'sometimes|array',
             'add_ons.*.uuid' => 'sometimes|nullable|string|max:255',
@@ -432,6 +433,9 @@ class ServiceController extends Controller
                 $orgId = auth()->user()->organization_id;
             }
 
+            $shouldSyncProductOptions = $request->has('product_options') || $request->boolean('sync_product_options');
+            $incomingProductOptions = (isset($data['product_options']) && is_array($data['product_options'])) ? $data['product_options'] : [];
+
             $shouldSyncAddOns = $request->has('add_ons') || $request->boolean('sync_add_ons');
             $incomingAddOns = (isset($data['add_ons']) && is_array($data['add_ons'])) ? $data['add_ons'] : [];
 
@@ -487,9 +491,9 @@ class ServiceController extends Controller
                     $orgSyncData['increment_sq_ft'] = $data['increment_sq_ft'];
                 }
 
-                if ($request->has('product_options') && is_array($data['product_options'])) {
+                if ($shouldSyncProductOptions) {
                     $optionsOverride = [];
-                    foreach ($data['product_options'] as $idx => $optData) {
+                    foreach ($incomingProductOptions as $idx => $optData) {
                         $optionsOverride[] = [
                             'uuid' => $optData['uuid'] ?? (string) Str::uuid(),
                             'title' => $optData['title'] ?? null,
@@ -543,11 +547,11 @@ class ServiceController extends Controller
                 // SUPER ADMIN / GLOBAL PORTAL: Update master service & defaults
                 $service->update($data);
 
-                if ($request->has('product_options')) {
+                if ($shouldSyncProductOptions) {
                     $currentOptionIds = $service->productOptions->pluck('id')->toArray();
                     $updatedOptionIds = [];
 
-                    foreach ($data['product_options'] as $optionData) {
+                    foreach ($incomingProductOptions as $optionData) {
                         if (isset($optionData['uuid'])) {
                             $option = ProductOption::where('uuid', $optionData['uuid'])->first();
                             if ($option && $option->service_id === $service->id) {
@@ -566,8 +570,6 @@ class ServiceController extends Controller
                     if (!empty($optionsToDelete)) {
                         ProductOption::whereIn('id', $optionsToDelete)->delete();
                     }
-                } elseif ($request->product_options === []) {
-                    $service->productOptions()->delete();
                 }
 
                 if ($shouldSyncAddOns) {

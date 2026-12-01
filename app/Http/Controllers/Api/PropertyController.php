@@ -20,7 +20,7 @@ use App\Enums\MediaAccessType;
 
 class PropertyController extends Controller
 {
-    public function index(): JsonResponse
+    public function index(Request $request): JsonResponse
     {
         try {
             $properties = Property::select([
@@ -34,7 +34,8 @@ class PropertyController extends Controller
                     $query->select('id', 'uuid', 'first_name', 'last_name', 'company_name', 'email', 'status', 'primary_phone');
                 },
                 'orders' => function($query) {
-                    $query->select('id', 'uuid', 'property_id', 'agent_id', 'amount', 'paid_amount', 'payment_status', 'order_status', 'created_at', 'co_agents', 'release_media_before_payment');
+                    $query->select('id', 'uuid', 'property_id', 'agent_id', 'amount', 'paid_amount', 'payment_status', 'order_status', 'created_at', 'co_agents', 'release_media_before_payment')
+                          ->orderBy('created_at', 'desc');
                 },
                 'orders.invoices' => function($query) {
                     $query->select('id', 'order_id', 'status', 'total', 'paid_amount', 'refunded_amount');
@@ -92,9 +93,89 @@ class PropertyController extends Controller
                 });
             }
 
-            $properties = $properties->get();
+            // Filters & Search
+            if ($request->filled('search')) {
+                $search = trim($request->input('search'));
+                $properties->where(function ($q) use ($search) {
+                    $q->where('address', 'like', "%{$search}%")
+                      ->orWhere('city', 'like', "%{$search}%")
+                      ->orWhere('suite', 'like', "%{$search}%")
+                      ->orWhere('mls_number', 'like', "%{$search}%")
+                      ->orWhereHas('orders', function ($oq) use ($search) {
+                          $oq->where('id', 'like', "%{$search}%")
+                             ->orWhere('uuid', 'like', "%{$search}%");
+                      });
+                });
+            }
 
-            $properties->each(function ($property) {
+            if ($request->filled('status') && $request->input('status') !== 'all') {
+                $status = $request->input('status');
+                if ($status === 'Cancelled') {
+                    $properties->whereHas('orders', function ($oq) {
+                        $oq->where('order_status', 'Cancelled');
+                    });
+                } else if ($status === 'Approval Pending') {
+                    $properties->whereHas('orders.tours.files', function ($fq) {
+                        $fq->where(function ($sub) {
+                            $sub->where('is_admin_approved', false)
+                                ->orWhere('is_admin_approved', 0)
+                                ->orWhere('is_admin_approved', '0');
+                        });
+                    });
+                } else {
+                    $properties->where('property_status', $status);
+                }
+            }
+
+            if ($request->filled('tour_activated') && $request->input('tour_activated') !== 'all') {
+                $tourVal = filter_var($request->input('tour_activated'), FILTER_VALIDATE_BOOLEAN);
+                $properties->where('tour_activated', $tourVal);
+            }
+
+            if ($request->filled('agent') && $request->input('agent') !== 'all') {
+                $agentParam = $request->input('agent');
+                $properties->whereHas('agent', function ($aq) use ($agentParam) {
+                    $aq->where('uuid', $agentParam);
+                });
+            }
+
+            // Sorting
+            $sortBy = $request->input('sort_by', 'newest');
+            switch ($sortBy) {
+                case 'oldest':
+                    $properties->orderBy('created_at', 'asc');
+                    break;
+                case 'price_high':
+                    $properties->orderBy('listing_price', 'desc');
+                    break;
+                case 'price_low':
+                    $properties->orderBy('listing_price', 'asc');
+                    break;
+                case 'address_asc':
+                    $properties->orderBy('address', 'asc');
+                    break;
+                case 'address_desc':
+                    $properties->orderBy('address', 'desc');
+                    break;
+                case 'newest':
+                default:
+                    $properties->orderBy('created_at', 'desc');
+                    break;
+            }
+
+            // Determine if request should be paginated
+            $shouldPaginate = $request->has('page') || $request->has('per_page') || $request->boolean('paginate');
+
+            if ($shouldPaginate) {
+                $perPage = max(1, min((int) $request->input('per_page', 10), 100));
+                $paginated = $properties->paginate($perPage);
+                $propertyCollection = $paginated->getCollection();
+            } else {
+                $paginated = null;
+                $propertyCollection = $properties->get();
+            }
+
+            $propertyCollection->each(function ($property) {
                 if (!$property->orders) {
                     return;
                 }
@@ -194,10 +275,27 @@ class PropertyController extends Controller
                 }
             });
 
+            if ($shouldPaginate && $paginated) {
+                return response()->json([
+                    'status' => true,
+                    'message' => 'Properties retrieved successfully',
+                    'data' => $paginated->items(),
+                    'pagination' => [
+                        'current_page' => $paginated->currentPage(),
+                        'last_page' => $paginated->lastPage(),
+                        'per_page' => $paginated->perPage(),
+                        'total' => $paginated->total(),
+                        'from' => $paginated->firstItem(),
+                        'to' => $paginated->lastItem(),
+                        'has_more' => $paginated->hasMorePages(),
+                    ]
+                ]);
+            }
+
             return response()->json([
                 'status' => true,
                 'message' => 'Properties retrieved successfully',
-                'data' => $properties
+                'data' => $propertyCollection
             ]);
         } catch (\Exception $e) {
             Log::error('Error retrieving properties: ' . $e->getMessage());

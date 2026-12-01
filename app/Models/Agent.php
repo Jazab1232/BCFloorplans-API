@@ -84,7 +84,7 @@ class Agent extends Authenticatable
         'tour_appearance' => 'array',
     ];
 
-    protected $appends = ['avatar_url', 'company_logo_url', 'company_banner_url', 'company_logos_urls', 'logo_url', 'banner_url'];
+    protected $appends = ['avatar_url', 'company_logo_url', 'company_banner_url', 'company_logos_urls', 'logo_url', 'banner_url', 'calendar_connected'];
 
 
     protected static function booted()
@@ -109,6 +109,11 @@ class Agent extends Authenticatable
     public function getAvatarUrlAttribute()
     {
         return $this->avatar ? Storage::disk('s3')->url('agents/' . $this->uuid . '/' . $this->avatar) : null;
+    }
+
+    public function getCalendarConnectedAttribute(): bool
+    {
+        return !empty($this->google_access_token) || !empty($this->google_refresh_token);
     }
 
     public function getCompanyLogoUrlAttribute()

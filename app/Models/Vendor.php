@@ -45,7 +45,7 @@ class Vendor extends Authenticatable
         'google_refresh_token',
     ];
     
-    protected $appends = ['avatar_url'];
+    protected $appends = ['avatar_url', 'calendar_connected'];
 
     public function company(): HasOne { 
         return $this->hasOne(VendorCompany::class);
@@ -107,6 +107,11 @@ class Vendor extends Authenticatable
     public function getAuthProvider()
     {
         return 'vendors';
+    }
+
+    public function getCalendarConnectedAttribute(): bool
+    {
+        return !empty($this->google_access_token) || !empty($this->google_refresh_token);
     }
     // app/Models/Vendor.php
     // VendorPortfolioImage
