@@ -376,6 +376,12 @@ class StripeAgentWebhookController extends Controller
                         }
 
                         $tourFilesQuery = \App\Models\TourFile::where('type', 'photo')
+                            ->where('is_admin_approved', true)
+                            ->where('is_hidden', false)
+                            ->where(function ($q) {
+                                $q->where('is_agent_approved', true)
+                                  ->orWhere('is_complimentary', true);
+                            })
                             ->whereHas('tour', function ($q) use ($order) {
                                 $q->where('order_id', $order->id);
                             });

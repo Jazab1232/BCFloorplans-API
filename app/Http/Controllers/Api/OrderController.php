@@ -318,14 +318,14 @@ class OrderController extends Controller
                         $slotVendor->workHours?->timezone ?? 'America/Vancouver'
                     );
 
-                    $slotStartDt = Carbon::createFromFormat('Y-m-d H:i:s', "{$slotDate} {$slotStart}", $propertyTz);
-                    $slotEndDt = Carbon::createFromFormat('Y-m-d H:i:s', "{$slotDate} {$slotEnd}", $propertyTz);
+                    $slotStartDt = GoogleCalendarService::parseWallClockInTimezone("{$slotDate} {$slotStart}", $propertyTz);
+                    $slotEndDt = GoogleCalendarService::parseWallClockInTimezone("{$slotDate} {$slotEnd}", $propertyTz);
 
                     $cacheKey = "vendor_gcal_events_{$slotVendor->id}_{$slotDate}_{$slotDate}";
                     try {
                         $events = Cache::remember($cacheKey, 60, function () use ($calendarService, $slotVendor, $slotDate, $propertyTz) {
-                            $startOfDay = Carbon::createFromFormat('Y-m-d', $slotDate, $propertyTz)->startOfDay();
-                            $endOfDay = Carbon::createFromFormat('Y-m-d', $slotDate, $propertyTz)->endOfDay();
+                            $startOfDay = GoogleCalendarService::parseWallClockInTimezone("{$slotDate} 00:00:00", $propertyTz);
+                            $endOfDay = GoogleCalendarService::parseWallClockInTimezone("{$slotDate} 23:59:59", $propertyTz);
                             return $calendarService->getEvents(
                                 $slotVendor,
                                 $startOfDay,

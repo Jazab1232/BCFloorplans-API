@@ -98,8 +98,12 @@ class ProcessUploadedImage implements ShouldQueue, ShouldBeUnique
                 }
             }
 
-            // Determine if watermarking should be skipped (paid OR released before payment)
-            $skipWatermark = (bool) $this->tourFile->is_paid || ($order && (bool) $order->release_media_before_payment);
+            // Determine if watermarking should be skipped:
+            // - Order is released before payment, OR
+            // - File is paid AND (selected by agent or complimentary)
+            $isReleasedBeforePayment = $order && (bool) $order->release_media_before_payment;
+            $isSelectedOrComplimentary = (bool) $this->tourFile->is_agent_approved || (bool) $this->tourFile->is_complimentary;
+            $skipWatermark = $isReleasedBeforePayment || ((bool) $this->tourFile->is_paid && $isSelectedOrComplimentary);
 
             // Generate all size variants
             $variants = $resizer->processImage(

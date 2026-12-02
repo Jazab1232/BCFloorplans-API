@@ -90,12 +90,77 @@ class AgentPaymentController extends Controller
         }
 
         // BYO Stripe: resolve the organization from the order so we use the correct Stripe account
-        $order = Order::find($request->order_id);
+        $order = Order::with('services')->find($request->order_id);
+        $authenticatedUser = auth()->user();
+
+        // Enforce media readiness and agent media selection before allowing Agent payment
+        $isAgentPayer = $authenticatedUser instanceof \App\Models\Agent
+            || $authenticatedUser instanceof \App\Models\SubAccount
+            || $paymentMode === 'self';
+
+        if ($order && $isAgentPayer) {
+            $tour = $order->tours()->first() ?? \App\Models\Tour::where('order_id', $order->id)->first();
+            $invoiceOrderServiceIds = isset($invoiceRecord) && $invoiceRecord
+                ? $invoiceRecord->items()->pluck('order_service_id')->filter()->unique()->values()->toArray()
+                : [];
+
+            if ($paymentType === 'service' && $serviceId) {
+                $targetOrderServices = $order->services->where('uuid', $serviceId);
+            } elseif (!empty($invoiceOrderServiceIds)) {
+                $targetOrderServices = $order->services->whereIn('id', $invoiceOrderServiceIds);
+            } else {
+                $targetOrderServices = $order->services->filter(function ($os) {
+                    $payStatus = strtoupper((string) ($os->payment_status ?? ''));
+                    $status = strtolower((string) ($os->status ?? ''));
+                    return !in_array($payStatus, ['PAID', 'REFUNDED'], true)
+                        && !in_array($status, ['cancelled', 'canceled'], true);
+                });
+            }
+
+            foreach ($targetOrderServices as $os) {
+                $serviceFilesExist = $tour
+                    ? \App\Models\TourFile::where('tour_id', $tour->id)
+                        ->where('service_id', $os->service_id)
+                        ->where('is_hidden', false)
+                        ->exists()
+                    : false;
+
+                if ($serviceFilesExist) {
+                    if (!$os->is_completed) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'Media for this service is not ready yet. Please wait until it is sent to you.',
+                            'code' => 'SERVICE_NOT_READY',
+                            'service_uuid' => $os->uuid,
+                        ], 422);
+                    }
+
+                    $hasSelectedMedia = \App\Models\TourFile::where('tour_id', $tour->id)
+                        ->where('service_id', $os->service_id)
+                        ->where('is_hidden', false)
+                        ->where('is_admin_approved', true)
+                        ->where(function ($q) {
+                            $q->where('is_agent_approved', true)
+                              ->orWhere('is_complimentary', true);
+                        })
+                        ->exists();
+
+                    if (!$hasSelectedMedia) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'Please select your media before proceeding to payment.',
+                            'code' => 'MEDIA_NOT_SELECTED',
+                            'service_uuid' => $os->uuid,
+                        ], 422);
+                    }
+                }
+            }
+        }
+
         $organization = $order ? Organization::find($order->organization_id) : null;
         $stripe = StripeResolverService::clientForOrganization($organization);
         
         try {
-            $authenticatedUser = auth()->user();
             $creatorUuid = $authenticatedUser ? $authenticatedUser->uuid : null;
             $creatorName = $authenticatedUser 
                 ? trim($authenticatedUser->first_name . ' ' . $authenticatedUser->last_name) 

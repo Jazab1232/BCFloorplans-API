@@ -1301,10 +1301,36 @@ class TourController extends Controller
                 ->get();
 
             $isAdminOrVendor = $user && ($user instanceof \App\Models\User || $user instanceof \App\Models\Vendor);
+            $isAgentUser = $user instanceof Agent || $user instanceof SubAccount;
             $isPaidOrder = $order && ($order->payment_status === 'PAID' || (bool) $order->release_media_before_payment);
+            $completedServiceIds = $order && $order->services
+                ? $order->services->where('is_completed', true)->pluck('service_id')->filter()->map(fn($id) => (int) $id)->values()->toArray()
+                : [];
+            $hasAnyCompletedService = !empty($completedServiceIds);
 
             // Add downloadable URLs to files and snapshots
-            $tours->transform(function ($tour) use ($isAdminOrVendor, $isPaidOrder, $order) {
+            $tours->transform(function ($tour) use ($isAdminOrVendor, $isAgentUser, $isPaidOrder, $order, $completedServiceIds, $hasAnyCompletedService) {
+                if ($isAgentUser) {
+                    $filteredFiles = $tour->files->filter(function ($file) use ($completedServiceIds) {
+                        if (!empty($file->is_complimentary)) {
+                            return true;
+                        }
+                        if (empty($file->is_admin_approved)) {
+                            return false;
+                        }
+                        if ($file->service_id && !in_array((int) $file->service_id, $completedServiceIds, true)) {
+                            return false;
+                        }
+                        return true;
+                    })->values();
+                    $tour->setRelation('files', $filteredFiles);
+
+                    $filteredSnapshots = $tour->snapshots->filter(function ($snapshot) use ($hasAnyCompletedService) {
+                        return !empty($snapshot->is_admin_approved) && $hasAnyCompletedService;
+                    })->values();
+                    $tour->setRelation('snapshots', $filteredSnapshots);
+                }
+
                 $tour->files->transform(function ($file) use ($isAdminOrVendor, $isPaidOrder) {
                     $isFloorPlan = $file->type === 'pdf' || 
                         ($file->service && (
@@ -1375,6 +1401,19 @@ class TourController extends Controller
 
                     return $link;
                 });
+
+                if ($isAgentUser) {
+                    $filteredLinks = $tour->links->filter(function ($link) use ($completedServiceIds) {
+                        if (empty($link->is_admin_approved)) {
+                            return false;
+                        }
+                        if ($link->service_id && !in_array((int) $link->service_id, $completedServiceIds, true)) {
+                            return false;
+                        }
+                        return true;
+                    })->values();
+                    $tour->setRelation('links', $filteredLinks);
+                }
 
                 return $tour;
             });
@@ -1520,12 +1559,14 @@ class TourController extends Controller
             $order = $file->tour ? ($file->tour->order ?? $file->tour->orders) : null;
             $orderReleased = $order && (bool) $order->release_media_before_payment;
 
-            if (!$isAdmin && !$file->is_paid && !$orderReleased && !$file->is_complimentary) {
-                // If it's a PDF or video, block download entirely if not paid
+            $isPaidForAgent = (bool) $file->is_paid && ((bool) $file->is_agent_approved || (bool) $file->is_complimentary);
+
+            if (!$isAdmin && !$isPaidForAgent && !$orderReleased && !$file->is_complimentary) {
+                // If it's a PDF or video, block download entirely if not paid & selected
                 // Or if it's an image and they haven't requested a specific (watermarked) size
                 $requestedSize = $request->query('size');
                 if (in_array($file->type, ['pdf', 'video']) || !$requestedSize) {
-                    abort(403, 'Payment required to download original media.');
+                    abort(403, 'Payment and media selection required to download original media.');
                 }
             }
 

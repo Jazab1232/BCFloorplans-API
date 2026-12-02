@@ -426,6 +426,37 @@ class GoogleCalendarService
     }
 
     /**
+     * Parse a wall-clock date/time in an IANA timezone, compensating for
+     * outdated PHP timezonedb on permanent-DST zones (Edmonton/Vancouver from Nov 2026).
+     */
+    public static function parseWallClockInTimezone($dateTime, string $tz): Carbon
+    {
+        $dt = ($dateTime instanceof Carbon)
+            ? $dateTime->copy()
+            : Carbon::parse((string)$dateTime, $tz);
+
+        if ($dt->year > 2026 || ($dt->year === 2026 && $dt->month >= 11)) {
+            if ($tz === 'America/Edmonton' && $dt->utcOffset() === -420) {
+                return Carbon::createFromFormat('Y-m-d H:i:s', $dt->format('Y-m-d H:i:s'), '-06:00');
+            }
+            if ($tz === 'America/Vancouver' && $dt->utcOffset() === -480) {
+                return Carbon::createFromFormat('Y-m-d H:i:s', $dt->format('Y-m-d H:i:s'), '-07:00');
+            }
+        }
+
+        return $dt;
+    }
+
+    /**
+     * Format a Carbon instance as RFC3339 for Google Calendar, compensating for
+     * outdated PHP timezonedb on permanent-DST zones (Edmonton/Vancouver from Nov 2026).
+     */
+    private function formatEventRfc3339(Carbon $dt, string $tz): string
+    {
+        return self::parseWallClockInTimezone($dt, $tz)->toRfc3339String();
+    }
+
+    /**
      * Create a new event/booking in vendor's calendar
      */
     public function createEvent(Model $model, array $eventData): ?string
@@ -453,11 +484,11 @@ class GoogleCalendarService
                 'summary' => $eventData['summary'] ?? 'Booking',
                 'description' => $eventData['description'] ?? '',
                 'start' => [
-                    'dateTime' => $startObj->toRfc3339String(),
+                    'dateTime' => $this->formatEventRfc3339($startObj, $tz),
                     'timeZone' => $tz,
                 ],
                 'end' => [
-                    'dateTime' => $endObj->toRfc3339String(),
+                    'dateTime' => $this->formatEventRfc3339($endObj, $tz),
                     'timeZone' => $tz,
                 ],
                 'attendees' => $eventData['attendees'] ?? [],
@@ -529,16 +560,17 @@ class GoogleCalendarService
             if (array_key_exists('location', $eventData)) {
                 $event->setLocation($eventData['location'] ?? '');
             }
+            $tz = $eventData['timezone'] ?? 'UTC';
             if (isset($eventData['start'])) {
                 $start = new \Google\Service\Calendar\EventDateTime();
-                $start->setDateTime(Carbon::parse($eventData['start'])->toRfc3339String());
-                $start->setTimeZone($eventData['timezone'] ?? 'UTC');
+                $start->setDateTime($this->formatEventRfc3339(Carbon::parse($eventData['start']), $tz));
+                $start->setTimeZone($tz);
                 $event->setStart($start);
             }
             if (isset($eventData['end'])) {
                 $end = new \Google\Service\Calendar\EventDateTime();
-                $end->setDateTime(Carbon::parse($eventData['end'])->toRfc3339String());
-                $end->setTimeZone($eventData['timezone'] ?? 'UTC');
+                $end->setDateTime($this->formatEventRfc3339(Carbon::parse($eventData['end']), $tz));
+                $end->setTimeZone($tz);
                 $event->setEnd($end);
             }
 
