@@ -294,11 +294,6 @@ class OrderController extends Controller
             $calendarService = class_exists(\App\Services\GoogleCalendarService::class) ? app(\App\Services\GoogleCalendarService::class) : null;
             if ($calendarService) {
                 foreach ($request->slots as $s) {
-                    $isOverride = $isAdmin && !empty($s['schedule_override']);
-                    if ($isOverride) {
-                        continue;
-                    }
-
                     $slotVendor = Vendor::where('uuid', $s['vendor_id'])->first();
                     if (!$slotVendor || !$slotVendor->google_access_token || !$slotVendor->sync_google_calendar) {
                         continue;
@@ -672,6 +667,40 @@ class OrderController extends Controller
 
                     if (!$slotService || !$slotVendor) {
                         continue;
+                    }
+
+                    $hasOverride = ($isAdmin && !empty($slot['schedule_override']));
+                    if (!$hasOverride && !empty($slot['date']) && !empty($slot['start_time']) && !empty($slot['end_time'])) {
+                        // Serialize concurrent bookings for the same vendor inside the transaction
+                        Vendor::where('id', $slotVendor->id)->lockForUpdate()->first();
+
+                        $slotStartNorm = strlen($slot['start_time']) === 5 ? "{$slot['start_time']}:00" : $slot['start_time'];
+                        $slotEndNorm = strlen($slot['end_time']) === 5 ? "{$slot['end_time']}:00" : $slot['end_time'];
+
+                        $conflictingSlot = OrderSlot::where('vendor_id', $slotVendor->id)
+                            ->whereDate('date', $slot['date'])
+                            ->where('order_id', '!=', $order->id)
+                            ->where(function ($q) {
+                                $q->whereNull('status')
+                                    ->orWhereNotIn('status', ['cancelled', 'Cancelled']);
+                            })
+                            ->whereHas('order', function ($q) {
+                                $q->whereNull('order_status')
+                                    ->orWhereNotIn('order_status', ['Cancelled', 'cancelled']);
+                            })
+                            ->where('start_time', '<', $slotEndNorm)
+                            ->where('end_time', '>', $slotStartNorm)
+                            ->first();
+
+                        if ($conflictingSlot) {
+                            if (DB::transactionLevel() > 0) {
+                                DB::rollBack();
+                            }
+                            return response()->json([
+                                'success' => false,
+                                'message' => "Selected time slot ({$slotStartNorm} - {$slotEndNorm}) on {$slot['date']} is already booked for {$slotVendor->first_name} {$slotVendor->last_name}.",
+                            ], 409);
+                        }
                     }
                     
                     $address = '';

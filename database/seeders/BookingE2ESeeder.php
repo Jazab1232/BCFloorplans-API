@@ -27,10 +27,23 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
+/**
+ * Safe, Idempotent E2E Seeder for Shared Dev & Local Test Databases.
+ *
+ * IMPORTANT: Never run `migrate:fresh` on a shared Dev server!
+ * Run instead:
+ *   php artisan db:seed --class=BookingE2ESeeder
+ *
+ * This seeder ONLY removes and recreates records belonging to its isolated
+ * organization (`bcf-e2e-test-org`) and `@e2e.test` accounts, leaving all other
+ * Dev data untouched.
+ */
 class BookingE2ESeeder extends Seeder
 {
     public function run(): void
     {
+        $this->cleanupPreviousE2EData();
+
         $password = bcrypt('Password123!');
         $tz = 'America/Vancouver';
         $nowVan = Carbon::now($tz);
@@ -247,23 +260,31 @@ class BookingE2ESeeder extends Seeder
 
         $this->seedWorkHours($charlie, $tz, satSunOff: false);
 
-        // 4. Categories & Services
-        $photoCat = ServiceCategory::create([
-            'uuid' => Str::uuid()->toString(),
-            'name' => 'Photography',
-            'type' => ['area'],
-        ]);
+        // 4. Categories & Services (match exact ServiceCategory names used by FileManager.tsx)
+        $hdrCat = ServiceCategory::firstOrCreate(
+            ['name' => 'HDR Photos'],
+            ['uuid' => Str::uuid()->toString(), 'type' => ['area']]
+        );
 
-        $twilightCat = ServiceCategory::create([
-            'uuid' => Str::uuid()->toString(),
-            'name' => 'Twilight Photos',
-            'type' => ['fixed'],
-        ]);
+        $floorPlanCat = ServiceCategory::firstOrCreate(
+            ['name' => 'Floor Plan'],
+            ['uuid' => Str::uuid()->toString(), 'type' => ['area']]
+        );
+
+        $stagingCat = ServiceCategory::firstOrCreate(
+            ['name' => 'Staging'],
+            ['uuid' => Str::uuid()->toString(), 'type' => ['fixed']]
+        );
+
+        $twilightCat = ServiceCategory::firstOrCreate(
+            ['name' => 'Twilight Photos'],
+            ['uuid' => Str::uuid()->toString(), 'type' => ['fixed']]
+        );
 
         $svcPhotos = Service::create([
             'uuid' => Str::uuid()->toString(),
             'organization_id' => $org->id,
-            'category_id' => $photoCat->id,
+            'category_id' => $hdrCat->id,
             'name' => 'E2E HDR Photos',
             'status' => true,
             'is_travel_required' => true,
@@ -276,7 +297,7 @@ class BookingE2ESeeder extends Seeder
         $svcFloorPlan = Service::create([
             'uuid' => Str::uuid()->toString(),
             'organization_id' => $org->id,
-            'category_id' => $photoCat->id,
+            'category_id' => $floorPlanCat->id,
             'name' => 'E2E Floor Plan',
             'status' => true,
             'is_travel_required' => true,
@@ -289,7 +310,7 @@ class BookingE2ESeeder extends Seeder
         $svcNoTravel = Service::create([
             'uuid' => Str::uuid()->toString(),
             'organization_id' => $org->id,
-            'category_id' => $photoCat->id,
+            'category_id' => $stagingCat->id,
             'name' => 'E2E Virtual Staging (No Travel)',
             'status' => true,
             'is_travel_required' => false,
@@ -314,11 +335,14 @@ class BookingE2ESeeder extends Seeder
 
         $services = [$svcPhotos, $svcFloorPlan, $svcNoTravel, $svcTwilight];
         foreach ($services as $svc) {
+            $isDynamicFloorPlan = ($svc->id === $svcFloorPlan->id);
+
             ProductOption::create([
                 'service_id' => $svc->id,
                 'title' => 'Standard',
                 'quantity' => 1,
-                'sq_ft_range' => '0-10000',
+                'sq_ft_range' => $isDynamicFloorPlan ? null : '0-10000',
+                'sq_ft_rate' => $isDynamicFloorPlan ? 0.10 : null,
                 'amount' => 250.00,
                 'min_price' => 250.00,
                 'service_duration' => $svc->base_duration_mins,
@@ -508,5 +532,92 @@ class BookingE2ESeeder extends Seeder
         ]);
 
         return $order;
+    }
+
+    /**
+     * Removes only previous E2E records (`bcf-e2e-test-org` and `@e2e.test` users/vendors/agents)
+     * so this seeder can be safely re-run on a shared Dev database without `migrate:fresh`.
+     */
+    protected function cleanupPreviousE2EData(): void
+    {
+        DB::transaction(function () {
+            $existingOrg = Organization::where('slug', 'bcf-e2e-test-org')->first();
+
+            $vendorIds = Vendor::withoutGlobalScopes()
+                ->where(function ($q) use ($existingOrg) {
+                    $q->whereIn('email', ['vendora@e2e.test', 'vendorb@e2e.test', 'vendorc@e2e.test']);
+                    if ($existingOrg) {
+                        $q->orWhere('organization_id', $existingOrg->id);
+                    }
+                })
+                ->pluck('id');
+
+            if ($existingOrg) {
+                $orderIds = Order::withoutGlobalScopes()
+                    ->where('organization_id', $existingOrg->id)
+                    ->pluck('id');
+
+                if ($orderIds->isNotEmpty()) {
+                    OrderSlot::whereIn('order_id', $orderIds)->delete();
+                    OrderService::whereIn('order_id', $orderIds)->delete();
+                    Order::withoutGlobalScopes()->whereIn('id', $orderIds)->delete();
+                }
+            }
+
+            if ($vendorIds->isNotEmpty()) {
+                OrderSlot::whereIn('vendor_id', $vendorIds)->delete();
+                VendorBreak::whereIn('vendor_id', $vendorIds)->delete();
+                VendorWorkHour::whereIn('vendor_id', $vendorIds)->delete();
+                VendorSetting::whereIn('vendor_id', $vendorIds)->delete();
+                VendorAddress::whereIn('vendor_id', $vendorIds)->delete();
+                VendorService::whereIn('vendor_id', $vendorIds)->delete();
+                Vendor::withoutGlobalScopes()->whereIn('id', $vendorIds)->delete();
+            }
+
+            if ($existingOrg) {
+                Property::withoutGlobalScopes()
+                    ->where('organization_id', $existingOrg->id)
+                    ->delete();
+            }
+
+            Agent::withoutGlobalScopes()
+                ->where(function ($q) use ($existingOrg) {
+                    $q->where('email', 'agent@e2e.test');
+                    if ($existingOrg) {
+                        $q->orWhere('organization_id', $existingOrg->id);
+                    }
+                })
+                ->delete();
+
+            $users = User::withoutGlobalScopes()
+                ->where(function ($q) use ($existingOrg) {
+                    $q->where('email', 'admin@e2e.test');
+                    if ($existingOrg) {
+                        $q->orWhere('organization_id', $existingOrg->id);
+                    }
+                })
+                ->get();
+
+            foreach ($users as $user) {
+                $user->roles()->detach();
+                $user->permissions()->detach();
+                $user->delete();
+            }
+
+            if ($existingOrg) {
+                $serviceIds = Service::withoutGlobalScopes()
+                    ->where('organization_id', $existingOrg->id)
+                    ->pluck('id');
+
+                if ($serviceIds->isNotEmpty()) {
+                    ProductOption::whereIn('service_id', $serviceIds)->delete();
+                    VendorService::whereIn('service_id', $serviceIds)->delete();
+                    Service::withoutGlobalScopes()->whereIn('id', $serviceIds)->delete();
+                }
+
+                DB::table('settings')->where('org_id', $existingOrg->uuid)->delete();
+                $existingOrg->delete();
+            }
+        });
     }
 }

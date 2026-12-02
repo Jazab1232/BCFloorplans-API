@@ -403,6 +403,9 @@ class GoogleCalendarService
             'ON', 'ONTARIO', 'QC', 'QUEBEC' => 'America/Toronto',
             'NB', 'NEW BRUNSWICK', 'NS', 'NOVA SCOTIA', 'PE', 'PRINCE EDWARD ISLAND' => 'America/Halifax',
             'NL', 'NEWFOUNDLAND', 'NEWFOUNDLAND AND LABRADOR' => 'America/St_Johns',
+            'YT', 'YUKON' => 'America/Whitehorse',
+            'NT', 'NORTHWEST TERRITORIES' => 'America/Yellowknife',
+            'NU', 'NUNAVUT' => 'America/Iqaluit',
 
             // US States - Pacific
             'CA', 'CALIFORNIA', 'WA', 'WASHINGTON', 'OR', 'OREGON', 'NV', 'NEVADA' => 'America/Los_Angeles',

@@ -39,7 +39,46 @@ return [
     |
     */
 
-    'debug' => (bool) env('APP_DEBUG', false),
+    'debug' => env('APP_ENV') === 'production' ? false : (bool) env('APP_DEBUG', false),
+
+    'debug_blacklist' => [
+        '_ENV' => [
+            'APP_KEY',
+            'DB_PASSWORD',
+            'REDIS_PASSWORD',
+            'MAIL_PASSWORD',
+            'RESEND_API_KEY',
+            'AWS_ACCESS_KEY_ID',
+            'AWS_SECRET_ACCESS_KEY',
+            'STRIPE_KEY',
+            'STRIPE_SECRET',
+            'STRIPE_WEBHOOK_SECRET',
+            'QUICKBOOKS_CLIENT_ID',
+            'QUICKBOOKS_CLIENT_SECRET',
+            'MLS_FTP_PASSWORD',
+            'GOOGLE_CLIENT_SECRET',
+            'PASSPORT_PRIVATE_KEY',
+            'PASSPORT_PUBLIC_KEY',
+        ],
+        '_SERVER' => [
+            'APP_KEY',
+            'DB_PASSWORD',
+            'REDIS_PASSWORD',
+            'MAIL_PASSWORD',
+            'RESEND_API_KEY',
+            'AWS_ACCESS_KEY_ID',
+            'AWS_SECRET_ACCESS_KEY',
+            'STRIPE_KEY',
+            'STRIPE_SECRET',
+            'STRIPE_WEBHOOK_SECRET',
+            'QUICKBOOKS_CLIENT_ID',
+            'QUICKBOOKS_CLIENT_SECRET',
+            'MLS_FTP_PASSWORD',
+            'GOOGLE_CLIENT_SECRET',
+            'PASSPORT_PRIVATE_KEY',
+            'PASSPORT_PUBLIC_KEY',
+        ],
+    ],
 
     /*
     |--------------------------------------------------------------------------

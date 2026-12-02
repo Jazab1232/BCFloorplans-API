@@ -75,7 +75,8 @@ class AuthController extends Controller
 
             // Try User (admin) login first
             if ($credentials['role'] === 'admin' || !isset($credentials['role'])) {
-                $user = User::where('email', $credentials['email'])->first();
+                $email = strtolower(trim($credentials['email']));
+                $user = User::whereRaw('LOWER(email) = ?', [$email])->first();
                 if ($user && Hash::check($credentials['password'], $user->password)) {
                     if (!$this->validateOrganizationAccess($user, $request)) {
                         return response()->json([
@@ -163,7 +164,8 @@ class AuthController extends Controller
 
             // Try Vendor login
             if ($credentials['role'] === 'vendor' || !isset($credentials['role'])) {
-                $vendor = Vendor::where('email', $credentials['email'])->first();
+                $email = strtolower(trim($credentials['email']));
+                $vendor = Vendor::whereRaw('LOWER(email) = ?', [$email])->first();
                 if ($vendor && Hash::check($credentials['password'], $vendor->password)) {
                     if (!$this->validateOrganizationAccess($vendor, $request)) {
                         return response()->json([
@@ -238,7 +240,7 @@ class AuthController extends Controller
 
             // Try to find user in different tables based on role or search all
             if ($role === 'admin' || !$role) {
-                $user = User::where('email', $email)->first();
+                $user = User::whereRaw('LOWER(email) = ?', [strtolower(trim($email))])->first();
                 if ($user) {
                     $userType = 'admin';
                 }
@@ -289,7 +291,9 @@ class AuthController extends Controller
             if (!$user) {
                 return response()->json([
                     'status' => false,
-                    'message' => 'User not found with this email address',
+                    'message' => $role
+                        ? "No {$role} account found with this email address."
+                        : 'User not found with this email address',
                 ], 404);
             }
 
