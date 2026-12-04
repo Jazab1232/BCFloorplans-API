@@ -5,9 +5,11 @@ namespace Tests\Feature;
 use App\Jobs\SyncOrderCalendarEvents;
 use App\Models\Agent;
 use App\Models\Order;
+use App\Models\OrderArea;
 use App\Models\OrderService;
 use App\Models\OrderSlot;
 use App\Models\Organization;
+use App\Models\OrganizationDomain;
 use App\Models\Property;
 use App\Models\Service;
 use App\Models\ServiceCategory;
@@ -430,5 +432,140 @@ class GoogleCalendarSyncAndAvailabilityTest extends TestCase
             ]);
 
         $this->assertContains($syncResp->getStatusCode(), [403, 404, 422]);
+    }
+
+    /**
+     * UC-61: Vendor Google Calendar event includes agent phone (never email), vendor portal link,
+     * service for vendor with added extras and areas to measure, full address with suite,
+     * square footage, site contact, appointment notes, and agent notes.
+     */
+    public function test_uc61_vendor_calendar_event_includes_required_details_and_vendor_link(): void
+    {
+        $this->org1->update([
+            'is_whitelabel' => true,
+            'domain' => 'bcfloorplans.com',
+        ]);
+
+        OrganizationDomain::create([
+            'organization_id' => $this->org1->id,
+            'domain' => 'team.bcfloorplans.com',
+            'portal_type' => 'vendor',
+        ]);
+
+        OrganizationDomain::create([
+            'organization_id' => $this->org1->id,
+            'domain' => 'my.bcfloorplans.com',
+            'portal_type' => 'agent',
+        ]);
+
+        $this->agent1->update([
+            'email' => 'secret-agent@example.com',
+            'primary_phone' => '604-555-0199',
+            'notes' => 'Prefers text updates before arrival',
+        ]);
+
+        $this->property->update([
+            'address' => '742 Evergreen Terrace',
+            'suite' => '305',
+            'city' => 'Vancouver',
+            'province' => 'BC',
+            'postal_code' => 'V6B 1A1',
+            'square_footage' => 1850,
+        ]);
+
+        $order = Order::create([
+            'uuid' => Str::uuid()->toString(),
+            'organization_id' => $this->org1->id,
+            'agent_id' => $this->agent1->id,
+            'property_id' => $this->property->id,
+            'amount' => 350.00,
+            'order_status' => 'Processing',
+            'payment_status' => 'UNPAID',
+            'notes' => [
+                ['note' => 'Lockbox code is 4321'],
+            ],
+            'meta' => [
+                'site_contact_name' => 'Pat Homeowner',
+                'site_contact_phone' => '604-555-0144',
+                'floorplan_areas' => ['Detached Garage', 'Covered Patio'],
+            ],
+        ]);
+
+        OrderArea::create([
+            'order_id' => $order->id,
+            'type' => 'Main Level',
+            'footage' => 1100,
+        ]);
+
+        OrderArea::create([
+            'order_id' => $order->id,
+            'type' => 'Upper Level',
+            'footage' => 750,
+        ]);
+
+        OrderService::create([
+            'order_id' => $order->id,
+            'service_id' => $this->service->id,
+            'vendor_id' => $this->vendor1->uuid,
+            'amount' => 350.00,
+            'add_ons' => [
+                ['title' => 'Rush 24h Delivery', 'amount' => 50],
+                ['title' => '2D + 3D Upgrade', 'amount' => 75],
+            ],
+        ]);
+
+        OrderSlot::create([
+            'order_id' => $order->id,
+            'service_id' => $this->service->id,
+            'vendor_id' => $this->vendor1->id,
+            'date' => $this->futureDate,
+            'start_time' => '10:00:00',
+            'end_time' => '11:30:00',
+            'status' => 'booked',
+        ]);
+
+        $capturedPayloads = [];
+        $mockGcal = Mockery::mock(GoogleCalendarService::class);
+        $mockGcal->shouldReceive('createEvent')
+            ->twice()
+            ->andReturnUsing(function ($model, $eventData) use (&$capturedPayloads) {
+                $capturedPayloads[get_class($model)] = $eventData;
+                return 'gcal-' . class_basename($model);
+            });
+        $this->app->instance(GoogleCalendarService::class, $mockGcal);
+
+        (new SyncOrderCalendarEvents($order->id))->handle();
+
+        $vendorPayload = $capturedPayloads[Vendor::class] ?? null;
+        $this->assertNotNull($vendorPayload, 'Vendor calendar event should be created.');
+
+        $desc = $vendorPayload['description'];
+        $location = $vendorPayload['location'];
+
+        // Agent phone shown, email NOT shown
+        $this->assertStringContainsString('604-555-0199', $desc);
+        $this->assertStringNotContainsString('secret-agent@example.com', $desc);
+
+        // Vendor bcfloorplans order link (NOT admin tojuco link)
+        $this->assertStringContainsString("https://team.bcfloorplans.com/dashboard/orders/{$order->uuid}", $desc);
+        $this->assertStringNotContainsString('tojuco.com', $desc);
+
+        // Service, added extras, and all areas to be measured
+        $this->assertStringContainsString($this->service->name, $desc);
+        $this->assertStringContainsString('Rush 24h Delivery, 2D + 3D Upgrade', $desc);
+        $this->assertStringContainsString('Main Level (1100 sqft), Upper Level (750 sqft)', $desc);
+        $this->assertStringContainsString('Detached Garage, Covered Patio', $desc);
+
+        // Full address including suite number
+        $this->assertStringContainsString('742 Evergreen Terrace, Suite 305', $location);
+        $this->assertStringContainsString('742 Evergreen Terrace, Suite 305', $desc);
+        $this->assertStringContainsString('Suite Number: 305', $desc);
+
+        // Square footage, site contact, appointment notes, agent notes
+        $this->assertStringContainsString('Square Footage: 1850 sqft', $desc);
+        $this->assertStringContainsString('Site Contact: Pat Homeowner', $desc);
+        $this->assertStringContainsString('Site Contact Phone: 604-555-0144', $desc);
+        $this->assertStringContainsString('Appointment Note: Lockbox code is 4321', $desc);
+        $this->assertStringContainsString('Agent Note: Prefers text updates before arrival', $desc);
     }
 }

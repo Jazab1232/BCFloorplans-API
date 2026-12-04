@@ -659,7 +659,7 @@ class GoogleCalendarController extends Controller
             $isAgent = $model instanceof Agent;
             $isVendor = $model instanceof Vendor;
 
-            if (!$model->google_access_token) {
+            if (!$model->google_refresh_token && !$model->google_access_token) {
                 return response()->json([
                     'success' => true,
                     'connected' => false,
@@ -796,7 +796,7 @@ class GoogleCalendarController extends Controller
             ]);
 
             $model = $this->getAuthenticatedModel($request);
-            if (!$model->google_access_token) {
+            if (!$model->google_refresh_token && !$model->google_access_token) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Google Calendar account not connected.'

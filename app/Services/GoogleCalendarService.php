@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Model;
 use Google\Client;
 use Google\Service\Calendar;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use DateTimeZone;
 
@@ -54,11 +55,15 @@ class GoogleCalendarService
             
             $modelType = class_basename($model);
             Log::info("Google Calendar Token fetched successfully for {$modelType} ID: " . $model->id);
-            
+
+            if (empty($token['refresh_token']) && empty($model->google_refresh_token)) {
+                Log::warning("Google OAuth callback did not return a refresh_token for {$modelType} ID: {$model->id}. Connection will expire in 1 hour.");
+            }
+
             $model->update([
                 'google_access_token' => $token['access_token'] ?? $model->google_access_token,
                 'google_refresh_token' => $token['refresh_token'] ?? $model->google_refresh_token,
-                'google_token_expires_at' => Carbon::now()->addSeconds($token['expires_in']),
+                'google_token_expires_at' => Carbon::now()->addSeconds($token['expires_in'] ?? 3600),
                 'google_calendar_id' => $model->google_calendar_id ?? 'primary',
                 'sync_google_calendar' => true,
             ]);
@@ -151,7 +156,7 @@ class GoogleCalendarService
 // }
     protected function setClientToken(Model $model): void
     {
-        if (!$model->google_access_token || !$model->google_refresh_token) {
+        if (!$model->google_refresh_token && !$model->google_access_token) {
             throw new \Exception('Google account not connected');
         }
 
@@ -160,54 +165,81 @@ class GoogleCalendarService
 
         $expiresAt = $model->google_token_expires_at ? Carbon::parse($model->google_token_expires_at) : null;
 
-        // ✅ Check if expired or within 2 minutes of expiration
-        if (!$expiresAt || $expiresAt->isPast() || now()->addMinutes(2)->gte($expiresAt)) {
-            Log::info("Google access token expired for {$modelType}. Refreshing...", [
-                'id' => $model->id,
-                'expired_at' => $model->google_token_expires_at,
-            ]);
-
-            $newToken = $this->client->fetchAccessTokenWithRefreshToken($model->google_refresh_token);
-
-            if (isset($newToken['error'])) {
-                Log::error('Google token refresh error', [
-                    'id' => $model->id,
-                    'model' => $modelType,
-                    'error' => $newToken
-                ]);
-
-                if (($newToken['error'] ?? '') === 'invalid_grant') {
-                    $errorMessage = 'Google refresh token is invalid or has been revoked. User must re-authorize.';
-                    Log::warning("{$modelType} {$model->id} Google connection broken: {$errorMessage}");
-
-                    // Clear tokens and disable sync given the connection is dead
-                    $model->update([
-                        'google_access_token' => null,
-                        'google_refresh_token' => null,
-                        'google_token_expires_at' => null,
-                        'sync_google_calendar' => false,
-                    ]);
-                } else {
-                    $errorMessage = $newToken['error_description'] ?? $newToken['error'];
-                }
-
-                throw new \Exception('Failed to refresh Google access token: ' . $errorMessage);
+        // ✅ Check if access token is missing, expired, or within 2 minutes of expiration
+        if (!$model->google_access_token || !$expiresAt || $expiresAt->isPast() || now()->addMinutes(2)->gte($expiresAt)) {
+            if (!$model->google_refresh_token) {
+                throw new \Exception('Google account not connected');
             }
 
-            $model->update([
-                'google_access_token' => $newToken['access_token'],
-                'google_token_expires_at' => now()->addSeconds($newToken['expires_in'] ?? 3600),
-                'google_refresh_token' => $newToken['refresh_token'] ?? $model->google_refresh_token,
-            ]);
+            $lock = Cache::lock("google_token_refresh_{$modelType}_{$model->id}", 15);
+            $lock->block(10, function () use ($model, $modelType) {
+                // Re-read fresh token state in case a concurrent request just refreshed it
+                $model->refresh();
+                $freshExpiresAt = $model->google_token_expires_at ? Carbon::parse($model->google_token_expires_at) : null;
 
-            Log::info('Google token refreshed successfully', [
-                'id' => $model->id,
-                'model' => $modelType,
-                'new_expiry' => now()->addSeconds($newToken['expires_in'] ?? 3600),
-            ]);
+                if ($model->google_access_token && $freshExpiresAt && now()->addMinutes(2)->lt($freshExpiresAt)) {
+                    $createdAt = $freshExpiresAt->copy()->subHour()->timestamp;
+                    $this->client->setAccessToken([
+                        'access_token' => $model->google_access_token,
+                        'refresh_token' => $model->google_refresh_token,
+                        'expires_in' => max(1, $freshExpiresAt->timestamp - time()),
+                        'created' => $createdAt,
+                    ]);
+                    return;
+                }
 
-            // Set updated token on client
-            $this->client->setAccessToken($newToken);
+                if (!$model->google_refresh_token) {
+                    throw new \Exception('Google account not connected');
+                }
+
+                Log::info("Google access token expired for {$modelType}. Refreshing...", [
+                    'id' => $model->id,
+                    'expired_at' => $model->google_token_expires_at,
+                ]);
+
+                $newToken = $this->client->fetchAccessTokenWithRefreshToken($model->google_refresh_token);
+
+                if (isset($newToken['error'])) {
+                    Log::error('Google token refresh error', [
+                        'id' => $model->id,
+                        'model' => $modelType,
+                        'error' => $newToken
+                    ]);
+
+                    if (($newToken['error'] ?? '') === 'invalid_grant') {
+                        $errorMessage = 'Google refresh token is invalid or has been revoked. User must re-authorize.';
+                        Log::warning("{$modelType} {$model->id} Google connection broken: {$errorMessage}");
+
+                        // Clear tokens and disable sync given the connection is dead
+                        $model->update([
+                            'google_access_token' => null,
+                            'google_refresh_token' => null,
+                            'google_token_expires_at' => null,
+                            'sync_google_calendar' => false,
+                        ]);
+                    } else {
+                        $errorMessage = $newToken['error_description'] ?? $newToken['error'];
+                    }
+
+                    throw new \Exception('Failed to refresh Google access token: ' . $errorMessage);
+                }
+
+                $newExpiresAt = now()->addSeconds($newToken['expires_in'] ?? 3600);
+                $model->update([
+                    'google_access_token' => $newToken['access_token'],
+                    'google_token_expires_at' => $newExpiresAt,
+                    'google_refresh_token' => $newToken['refresh_token'] ?? $model->google_refresh_token,
+                ]);
+
+                Log::info('Google token refreshed successfully', [
+                    'id' => $model->id,
+                    'model' => $modelType,
+                    'new_expiry' => $newExpiresAt,
+                ]);
+
+                // Set updated token on client
+                $this->client->setAccessToken($newToken);
+            });
         } else {
             // Token is still valid
             $createdAt = $expiresAt->copy()->subHour()->timestamp;
@@ -464,7 +496,7 @@ class GoogleCalendarService
      */
     public function createEvent(Model $model, array $eventData): ?string
     {
-        if (!$model->google_access_token) {
+        if (!$model->google_refresh_token && !$model->google_access_token) {
             Log::error('Cannot create event: user not connected to Google Calendar');
             return null;
         }
@@ -542,7 +574,7 @@ class GoogleCalendarService
      */
     public function updateEvent(Model $model, string $eventId, array $eventData): bool
     {
-        if (!$model->google_access_token) {
+        if (!$model->google_refresh_token && !$model->google_access_token) {
             Log::error('Cannot update event: user not connected to Google Calendar');
             return false;
         }
@@ -606,7 +638,7 @@ class GoogleCalendarService
      */
     public function deleteEvent(Model $model, string $eventId): bool
     {
-        if (!$model->google_access_token) {
+        if (!$model->google_refresh_token && !$model->google_access_token) {
             Log::error('Cannot delete event: user not connected to Google Calendar');
             return false;
         }
@@ -752,7 +784,7 @@ class GoogleCalendarService
      */
     public function listCalendars(Model $model): array
     {
-        if (!$model->google_access_token) {
+        if (!$model->google_refresh_token && !$model->google_access_token) {
             return [];
         }
 

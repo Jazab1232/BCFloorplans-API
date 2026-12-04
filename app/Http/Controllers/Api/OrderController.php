@@ -164,6 +164,12 @@ class OrderController extends Controller
                 ]);
             }
 
+            $settingsService = app(\App\Services\SettingsService::class);
+            $agentUuid = $order->agent?->uuid;
+            $orgUuid = $order->organization?->uuid ?? $order->agent?->organization?->uuid;
+            $order->effective_tour_appearance = $settingsService->getEffectiveTourAppearance($orgUuid, $agentUuid);
+            $order->effective_tour_settings = $settingsService->getEffectiveTourSettings($orgUuid, $agentUuid);
+
             return response()->json([
                 'success' => true,
                 'data' => $this->filterOrderNotes($order),

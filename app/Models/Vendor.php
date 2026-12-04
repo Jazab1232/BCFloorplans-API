@@ -26,6 +26,7 @@ class Vendor extends Authenticatable
 
     protected $casts = [
         'quickbooks_synced_at' => 'datetime',
+        'google_token_expires_at' => 'datetime',
         'sync_google_calendar' => 'boolean',
         'notification_email' => 'boolean',
         'status' => 'boolean',

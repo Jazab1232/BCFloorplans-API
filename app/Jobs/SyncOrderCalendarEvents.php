@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\Order;
 use App\Models\OrderSlot;
+use App\Services\EmailDispatchService;
 use App\Services\GoogleCalendarService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -52,6 +53,7 @@ class SyncOrderCalendarEvents implements ShouldQueue
                 'areas',
                 'agent',
                 'property',
+                'organization.domains',
             ])->find($this->orderId);
 
             if (!$order) {
@@ -139,7 +141,7 @@ class SyncOrderCalendarEvents implements ShouldQueue
             return;
         }
 
-        if (!$vendor->google_access_token) {
+        if (!$vendor->google_refresh_token && !$vendor->google_access_token) {
             Log::info('Vendor skipped (no Google calendar token)', [
                 'vendor_id' => $vendor->id,
                 'order_id' => $order->id,
@@ -248,7 +250,7 @@ class SyncOrderCalendarEvents implements ShouldQueue
             return;
         }
 
-        if (!$agent->google_access_token) {
+        if (!$agent->google_refresh_token && !$agent->google_access_token) {
             Log::info('Agent skipped (no Google calendar token)', [
                 'agent_id' => $agent->id,
                 'order_id' => $order->id,
@@ -379,8 +381,12 @@ class SyncOrderCalendarEvents implements ShouldQueue
             $slot->vendor->last_name ?? ''
         );
 
+        $agentPortalUrl = app(EmailDispatchService::class)
+            ->resolvePortalBaseUrl('agent', $order->organization)
+            ?: rtrim((string) config('app.frontend_url'), '/');
+
         $lines[] = "";
-        $lines[] = "🔗 View Order: " . config('app.frontend_url') . "/orders/" . $order->uuid;
+        $lines[] = "🔗 View Order: {$agentPortalUrl}/dashboard/orders/{$order->uuid}";
 
         return implode("\n", $lines);
     }
@@ -394,19 +400,30 @@ class SyncOrderCalendarEvents implements ShouldQueue
     }
 
     /**
+     * Find the OrderService row matching a given OrderSlot (accounting for Vendor UUID vs ID)
+     */
+    protected function findMatchingOrderService(Order $order, OrderSlot $slot)
+    {
+        $slotVendorUuid = $slot->vendor?->uuid;
+
+        return $order->services->first(function ($os) use ($slot, $slotVendorUuid) {
+            if ($os->service_id != $slot->service_id) {
+                return false;
+            }
+            if ($os->vendor_id && ($slotVendorUuid || $slot->vendor_id)) {
+                return ($slotVendorUuid && $os->vendor_id === $slotVendorUuid)
+                    || ($slot->vendor_id && (string) $os->vendor_id === (string) $slot->vendor_id);
+            }
+            return true;
+        }) ?: $order->services->firstWhere('service_id', $slot->service_id);
+    }
+
+    /**
      * Resolve job title for vendor appointment (e.g. 2D Floor Plan, 35 HDR Photos, HD Video)
      */
     protected function resolveVendorJobTitle(Order $order, OrderSlot $slot): string
     {
-        $matchingService = $order->services->first(function ($os) use ($slot) {
-            if ($os->service_id == $slot->service_id) {
-                if ($slot->vendor_id && $os->vendor_id) {
-                    return $os->vendor_id == $slot->vendor_id;
-                }
-                return true;
-            }
-            return false;
-        }) ?: $order->services->firstWhere('service_id', $slot->service_id);
+        $matchingService = $this->findMatchingOrderService($order, $slot);
 
         $sName = trim($slot->service->name ?? $matchingService?->service?->name ?? 'Service');
         $optTitle = trim($matchingService?->option?->title ?? '');
@@ -433,11 +450,22 @@ class SyncOrderCalendarEvents implements ShouldQueue
     protected function resolveEventLocation(Order $order): string
     {
         $prop = $order->property;
+        $orderMeta = is_array($order->meta) ? $order->meta : (json_decode($order->meta ?? '', true) ?: []);
         $addressParts = [];
 
-        $street = $prop->address ?? $order->property_address ?? '';
-        if (!empty($street)) {
-            $addressParts[] = trim($street);
+        $street = trim((string) ($prop->address ?? $order->property_address ?? ''));
+        $suite = trim((string) ($prop->suite ?? $order->suite ?? $orderMeta['suite'] ?? ''));
+        if ($suite !== '') {
+            $cleanSuite = preg_replace('/^(suite|unit|#)\s*/i', '', $suite);
+            if ($street !== '' && stripos($street, $cleanSuite) === false) {
+                $street = "{$street}, Suite {$cleanSuite}";
+            } elseif ($street === '') {
+                $street = "Suite {$cleanSuite}";
+            }
+        }
+
+        if ($street !== '') {
+            $addressParts[] = $street;
         }
         if (!empty($prop->city)) {
             $addressParts[] = trim($prop->city);
@@ -471,13 +499,24 @@ class SyncOrderCalendarEvents implements ShouldQueue
         $agentName = $order->agent
             ? trim("{$order->agent->first_name} {$order->agent->last_name}")
             : '';
-        $agentPhone = $order->agent->primary_phone ?? $order->agent->secondary_phone ?? '';
+        $agentPhone = trim((string) ($order->agent->primary_phone ?? ''))
+            ?: trim((string) ($order->agent->secondary_phone ?? ''));
 
         if (!empty($agentName)) {
             $lines[] = "Agent Name: {$agentName}";
         }
         if (!empty($agentPhone)) {
-            $lines[] = "Phone: {$agentPhone}";
+            $lines[] = "Agent Phone: {$agentPhone}";
+        }
+
+        // Service & Full Address
+        $matchingService = $this->findMatchingOrderService($order, $slot);
+        $serviceTitle = $this->resolveVendorJobTitle($order, $slot);
+        $lines[] = "Service: {$serviceTitle}";
+
+        $fullAddress = $this->resolveEventLocation($order);
+        if (!empty($fullAddress)) {
+            $lines[] = "Address: {$fullAddress}";
         }
 
         // 2. Additional Details (Job & Appointment Notes)
@@ -500,16 +539,19 @@ class SyncOrderCalendarEvents implements ShouldQueue
             $additionalLines[] = "Square Footage: {$totalSqFt} sqft";
         }
 
-        // Matching Service & Photos
-        $matchingService = $order->services->first(function ($os) use ($slot) {
-            if ($os->service_id == $slot->service_id) {
-                if ($slot->vendor_id && $os->vendor_id) {
-                    return $os->vendor_id == $slot->vendor_id;
-                }
-                return true;
+        // Added Extras (Service Add-ons)
+        $addOns = is_array($matchingService?->add_ons) ? $matchingService->add_ons : [];
+        $addOnNames = [];
+        foreach ($addOns as $addOn) {
+            if (is_array($addOn) && !empty($addOn['title'])) {
+                $addOnNames[] = trim((string) $addOn['title']);
+            } elseif (is_string($addOn) && trim($addOn) !== '') {
+                $addOnNames[] = trim($addOn);
             }
-            return false;
-        }) ?: $order->services->firstWhere('service_id', $slot->service_id);
+        }
+        if (!empty($addOnNames)) {
+            $additionalLines[] = "Added Extras: " . implode(', ', $addOnNames);
+        }
 
         $sName = $slot->service->name ?? $matchingService?->service?->name ?? '';
         $optTitle = $matchingService?->option?->title ?? '';
@@ -522,7 +564,19 @@ class SyncOrderCalendarEvents implements ShouldQueue
             }
         }
 
-        // Floor Plan Details (Other areas to measure & special notes)
+        // Areas to Measure (OrderArea records + Floor Plan Other Areas & Notes)
+        if ($order->areas && $order->areas->isNotEmpty()) {
+            $measuredAreaLabels = $order->areas->map(function ($area) {
+                $label = trim((string) ($area->custom_title ?: $area->type ?: 'Area'));
+                $sqft = (int) ($area->footage ?? 0);
+                return $sqft > 0 ? "{$label} ({$sqft} sqft)" : $label;
+            })->filter()->values()->all();
+
+            if (!empty($measuredAreaLabels)) {
+                $additionalLines[] = "Areas to Measure: " . implode(', ', $measuredAreaLabels);
+            }
+        }
+
         $fpAreas = $orderMeta['floorplan_areas'] ?? [];
         $fpNotes = $orderMeta['floorplan_notes'] ?? '';
         $isFloorPlan = preg_match('/floor\s*plan|measure/i', $sName) || preg_match('/floor\s*plan|measure/i', $optTitle);
@@ -550,8 +604,12 @@ class SyncOrderCalendarEvents implements ShouldQueue
         // Site Contact (from meta, co-agents, or default to agent)
         $siteContactName = $orderMeta['site_contact_name'] ?? $orderMeta['site_contact'] ?? null;
         $siteContactPhone = $orderMeta['site_contact_phone'] ?? null;
-        if (!$siteContactName && !empty($prop->co_agents) && is_array($prop->co_agents) && count($prop->co_agents) > 0) {
-            $co = $prop->co_agents[0];
+        $coAgents = !empty($order->co_agents) ? $order->co_agents : ($prop->co_agents ?? []);
+        if (is_string($coAgents)) {
+            $coAgents = json_decode($coAgents, true) ?: [];
+        }
+        if (!$siteContactName && is_array($coAgents) && count($coAgents) > 0) {
+            $co = $coAgents[0];
             $siteContactName = $co['name'] ?? trim(($co['first_name'] ?? '') . ' ' . ($co['last_name'] ?? ''));
             $siteContactPhone = $co['phone'] ?? $co['primary_phone'] ?? null;
         }
@@ -562,7 +620,7 @@ class SyncOrderCalendarEvents implements ShouldQueue
         if (!empty($siteContactName)) {
             $additionalLines[] = "Site Contact: {$siteContactName}";
             if (!empty($siteContactPhone)) {
-                $additionalLines[] = "Phone: {$siteContactPhone}";
+                $additionalLines[] = "Site Contact Phone: {$siteContactPhone}";
             }
         }
 
@@ -612,6 +670,14 @@ class SyncOrderCalendarEvents implements ShouldQueue
                 $osDate = Carbon::parse($os->date)->format('m/d/Y');
                 $lines[] = "Service: {$osServiceName}, Who: {$osVendorName}, Time: {$osTime}, Date: {$osDate}";
             }
+        }
+
+        // 4. Vendor Portal Order Link
+        $vendorPortalUrl = app(EmailDispatchService::class)
+            ->resolvePortalBaseUrl('vendor', $order->organization);
+        if (!empty($vendorPortalUrl) && !empty($order->uuid)) {
+            $lines[] = "";
+            $lines[] = "🔗 View Order: {$vendorPortalUrl}/dashboard/orders/{$order->uuid}";
         }
 
         return implode("\n", $lines);
