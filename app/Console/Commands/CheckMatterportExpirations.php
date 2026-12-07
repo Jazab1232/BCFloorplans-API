@@ -207,9 +207,15 @@ class CheckMatterportExpirations extends Command
                         'quantity' => 1,
                         'unit_price' => $amount,
                         'amount' => $amount,
+                        'is_extra' => false,
+                        'gst_enabled' => true,
+                        'pst_enabled' => false,
                         'tax_amount' => $taxCalc['total_tax_amount'],
                         'gst_amount' => $taxCalc['gst_amount'],
                     ]);
+
+                    Invoice::syncMatterportRenewalDiscount($invoice, $order, $tour, $amount);
+                    $invoice->recalculateTotals();
 
                     $generatedDraftInvoices++;
                     $this->info("Auto-generated draft renewal invoice #{$invoice->invoice_number} for Tour Link #{$link->id}");

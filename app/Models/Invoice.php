@@ -827,19 +827,16 @@ class Invoice extends Model
         }
 
         $isSingleService = collect($services)->count() === 1;
+        $metrics = static::getOrderAreaMetrics($order);
 
         $preparedItems = [];
         foreach ($services as $os) {
             $isPerSqft = static::isPerSqftRateService($os);
-            // On consolidated invoice, roll totalAreaCharges into the per-sqft service line item
             $svcBase = (float)$os->amount;
-            if (!$isSingleService && $isPerSqft) {
-                $metrics = static::getOrderAreaMetrics($order);
-                $svcBase += (float)($metrics['total_area_charges'] ?? 0);
-            }
             $amount = $svcBase * $multiplier;
             $serviceModel = $os->service ?? null;
-            $itemDescription = ($os->custom ?: ($serviceModel->name ?? 'Service')) . ($multiplier < 1 ? " (" . ($multiplier * 100) . "%)" : "");
+            $serviceLabel = $os->custom ?: ($serviceModel->name ?? 'Service');
+            $itemDescription = $serviceLabel . ($multiplier < 1 ? " (" . ($multiplier * 100) . "%)" : "");
 
             $preparedItems[] = [
                 'order_service' => $os,
@@ -847,30 +844,35 @@ class Invoice extends Model
                 'amount' => $amount,
                 'description' => $itemDescription,
             ];
+
+            // On consolidated (multi-service) invoices, show Other Areas separately for each floorplan service.
+            if (!$isSingleService && $isPerSqft) {
+                foreach (static::buildAreaChargeSpecs($metrics, $multiplier, $serviceLabel, true) as $spec) {
+                    $preparedItems[] = [
+                        'order_service' => $os,
+                        'service' => $serviceModel,
+                        'amount' => $spec['amount'],
+                        'description' => $spec['description'],
+                        'is_extra' => true,
+                        'meta' => $spec['meta'],
+                    ];
+                }
+            }
         }
 
         if ($isSingleService) {
             $singleService = collect($services)->first();
-            $metrics = static::getOrderAreaMetrics($order);
-            $fixedOther = round((float)($metrics['custom_other_charges'] ?? 0) * $multiplier, 2);
-            $excessOther = round((float)($metrics['excess_other_charge'] ?? 0) * $multiplier, 2);
-            if ($fixedOther > 0) {
-                $preparedItems[] = [
-                    'order_service' => $singleService,
-                    'service' => $singleService->service,
-                    'amount' => $fixedOther,
-                    'description' => 'Other Areas fixed charges',
-                    'is_extra' => true,
-                ];
-            }
-            if ($excessOther > 0) {
-                $preparedItems[] = [
-                    'order_service' => $singleService,
-                    'service' => $singleService->service,
-                    'amount' => $excessOther,
-                    'description' => 'Other Areas above free allowance',
-                    'is_extra' => true,
-                ];
+            if (static::isPerSqftRateService($singleService)) {
+                foreach (static::buildAreaChargeSpecs($metrics, $multiplier) as $spec) {
+                    $preparedItems[] = [
+                        'order_service' => $singleService,
+                        'service' => $singleService->service,
+                        'amount' => $spec['amount'],
+                        'description' => $spec['description'],
+                        'is_extra' => true,
+                        'meta' => $spec['meta'],
+                    ];
+                }
             }
 
             $winner = static::resolveServiceWinningDiscount($order, $singleService, $multiplier);
@@ -1016,7 +1018,7 @@ class Invoice extends Model
             $isAgentDisc = !empty($prep['is_agent_discount']);
             $isCodeDisc = !empty($prep['is_code_discount']);
 
-            $meta = null;
+            $meta = $prep['meta'] ?? null;
             if ($isPkgDisc) {
                 $meta = ['type' => 'package_discount', 'package_id' => $prep['package_id'] ?? null];
             } elseif ($isAgentDisc) {
@@ -1024,7 +1026,7 @@ class Invoice extends Model
             } elseif ($isCodeDisc) {
                 $meta = ['type' => 'code_discount'];
             }
-            if ($meta) {
+            if ($meta && ($isPkgDisc || $isAgentDisc || $isCodeDisc)) {
                 if (isset($prep['pst_applicable_amount'])) {
                     $meta['pst_applicable_amount'] = $prep['pst_applicable_amount'];
                 }
@@ -1044,7 +1046,7 @@ class Invoice extends Model
                 'pst_amount' => $calcItem['pst_amount'] ?? ($calcItem['tax_breakdown']['PST'] ?? 0.0),
                 'gst_enabled' => $calcItem['gst_enabled'] ?? true,
                 'pst_enabled' => $calcItem['pst_enabled'] ?? false,
-                'is_extra' => $isPkgDisc || $isAgentDisc || $isCodeDisc,
+                'is_extra' => !empty($prep['is_extra']) || $isPkgDisc || $isAgentDisc || $isCodeDisc,
                 'meta' => $meta,
             ];
         }
@@ -1128,33 +1130,39 @@ class Invoice extends Model
 
             // Fallback for legacy discount items that do not yet have pst_applicable_amount in meta:
             if ($isDiscount && $pstApplicable === null && $this->order) {
-                $multiplier = (float)($this->split_details['percentage'] ?? 100) / 100;
-                if ($multiplier <= 0) $multiplier = 1.0;
-
-                if ($isServiceInvoice) {
-                    $orderSvc = $this->order->services->firstWhere('id', $distinctServices->first());
-                    if ($orderSvc && $orderSvc->service) {
-                        [$hasGst, $hasPst] = \App\Http\Controllers\Api\InvoiceController::resolveServiceTaxFlags($orderSvc->service, $this->organization_id);
-                        $pstApplicable = $hasPst ? $amount : 0.0;
-                        $gstApplicable = $hasGst ? $amount : 0.0;
-                    }
+                $isRenewalInv = str_contains(strtolower($this->notes ?? ''), 'hosting renewal');
+                if ($isRenewalInv) {
+                    $pstApplicable = $item->pst_enabled ? $amount : 0.0;
+                    $gstApplicable = ($item->gst_enabled ?? true) ? $amount : 0.0;
                 } else {
-                    // Consolidated invoice: aggregate from order services for this discount category
-                    $targetType = $isPkgDisc ? 'package_discount' : ($isAgentDisc ? 'agent_discount' : ($isCodeDisc ? 'code_discount' : null));
-                    if ($targetType) {
-                        $discPst = 0.0;
-                        $discGst = 0.0;
-                        foreach ($this->order->services as $os) {
-                            $winner = static::resolveServiceWinningDiscount($this->order, $os, $multiplier);
-                            if (!$winner || ($winner['type'] ?? '') !== $targetType) continue;
-                            $wAmt = abs((float)($winner['amount'] ?? 0));
-                            if ($wAmt <= 0) continue;
-                            [$hasGst, $hasPst] = \App\Http\Controllers\Api\InvoiceController::resolveServiceTaxFlags($os->service, $this->organization_id);
-                            if ($hasPst) $discPst += $wAmt;
-                            if ($hasGst) $discGst += $wAmt;
+                    $multiplier = (float)($this->split_details['percentage'] ?? 100) / 100;
+                    if ($multiplier <= 0) $multiplier = 1.0;
+
+                    if ($isServiceInvoice) {
+                        $orderSvc = $this->order->services->firstWhere('id', $distinctServices->first());
+                        if ($orderSvc && $orderSvc->service) {
+                            [$hasGst, $hasPst] = \App\Http\Controllers\Api\InvoiceController::resolveServiceTaxFlags($orderSvc->service, $this->organization_id);
+                            $pstApplicable = $hasPst ? $amount : 0.0;
+                            $gstApplicable = $hasGst ? $amount : 0.0;
                         }
-                        $pstApplicable = -round($discPst, 2);
-                        $gstApplicable = -round($discGst, 2);
+                    } else {
+                        // Consolidated invoice: aggregate from order services for this discount category
+                        $targetType = $isPkgDisc ? 'package_discount' : ($isAgentDisc ? 'agent_discount' : ($isCodeDisc ? 'code_discount' : null));
+                        if ($targetType) {
+                            $discPst = 0.0;
+                            $discGst = 0.0;
+                            foreach ($this->order->services as $os) {
+                                $winner = static::resolveServiceWinningDiscount($this->order, $os, $multiplier);
+                                if (!$winner || ($winner['type'] ?? '') !== $targetType) continue;
+                                $wAmt = abs((float)($winner['amount'] ?? 0));
+                                if ($wAmt <= 0) continue;
+                                [$hasGst, $hasPst] = \App\Http\Controllers\Api\InvoiceController::resolveServiceTaxFlags($os->service, $this->organization_id);
+                                if ($hasPst) $discPst += $wAmt;
+                                if ($hasGst) $discGst += $wAmt;
+                            }
+                            $pstApplicable = -round($discPst, 2);
+                            $gstApplicable = -round($discGst, 2);
+                        }
                     }
                 }
             }
@@ -1730,15 +1738,13 @@ class Invoice extends Model
 
                 // 1. Add or Update items (consolidated invoice contains all order services)
                 foreach ($allOrderServices as $os) {
-                    $isPerSqftRate = static::isPerSqftRateService($os);
                     // os->amount stores the calculated total (e.g. 2500 sqft × $0.10 = $250).
                     // option->amount is only the per-unit RATE — never use it as the invoice amount.
-                    $effectiveServiceAmount = $isPerSqftRate 
-                        ? ((float)$os->amount + $totalAreaCharges)
-                        : (float)$os->amount;
+                    $effectiveServiceAmount = (float)$os->amount;
 
                     $expectedAmount = round($effectiveServiceAmount * $multiplier, 2);
-                    $itemDescription = ($os->custom ?: ($os->service->name ?? 'Service')) . ($multiplier < 1 ? " (" . ($multiplier * 100) . "%)" : "");
+                    $serviceLabel = $os->custom ?: ($os->service->name ?? 'Service');
+                    $itemDescription = $serviceLabel . ($multiplier < 1 ? " (" . ($multiplier * 100) . "%)" : "");
 
                     if ($currentItems->has($os->id)) {
                         $item = $currentItems[$os->id];
@@ -1771,16 +1777,36 @@ class Invoice extends Model
                     }
                 }
 
-                // 3. Clean up any standalone area charge items on consolidated invoice
-                $consolidatedAreaItems = $invoice->items()
-                    ->where('is_extra', true)
-                    ->whereIn('description', ['Other Areas fixed charges', 'Other Areas above free allowance'])
-                    ->get();
-                if ($consolidatedAreaItems->isNotEmpty()) {
-                    foreach ($consolidatedAreaItems as $cItem) {
-                        $cItem->delete();
-                        $hasChanged = true;
+                // 3. Sync separate Other Area line items per floorplan (per-sqft) service on consolidated invoice
+                $invoice->load('items');
+                foreach ($allOrderServices as $os) {
+                    $serviceLabel = $os->custom ?: ($os->service->name ?? 'Service');
+                    if (static::isPerSqftRateService($os)) {
+                        $hasChanged = static::syncAreaChargeItems(
+                            $invoice,
+                            $areaMetrics,
+                            $multiplier,
+                            $os->id,
+                            $serviceLabel,
+                            true
+                        ) || $hasChanged;
+                    } else {
+                        $strayForService = $invoice->items
+                            ->where('order_service_id', $os->id)
+                            ->filter(fn($item) => static::isAreaChargeItem($item));
+                        foreach ($strayForService as $stray) {
+                            $stray->delete();
+                            $hasChanged = true;
+                        }
                     }
+                }
+
+                // Clean up any orphaned area items (from removed services or legacy unattached items)
+                $orphanedAreaItems = $invoice->items
+                    ->filter(fn($item) => static::isAreaChargeItem($item) && (empty($item->order_service_id) || !in_array($item->order_service_id, $allOrderServiceIds)));
+                foreach ($orphanedAreaItems as $orphan) {
+                    $orphan->delete();
+                    $hasChanged = true;
                 }
 
                 // 4. Sync package/agent/code discount items on consolidated invoice — multi-category line items under Per-Service Best Discount Engine.
@@ -2086,10 +2112,8 @@ class Invoice extends Model
                     ) || $serviceInvoiceChanged;
                 } else {
                     // Clean up any stray area charge items if this is NOT a per-sqft rate service
-                    $strayItems = $invoice->items()
-                        ->where('is_extra', true)
-                        ->whereIn('description', ['Other Areas fixed charges', 'Other Areas above free allowance'])
-                        ->get();
+                    $strayItems = $invoice->items
+                        ->filter(fn($item) => static::isAreaChargeItem($item));
                     if ($strayItems->isNotEmpty()) {
                         foreach ($strayItems as $stray) {
                             $stray->delete();
@@ -2317,39 +2341,143 @@ class Invoice extends Model
     }
 
     /**
-     * Sync fixed Other Area and allowance-excess charges on invoices,
-     * attached to the area OrderService.
+     * Build Other Area line item specifications (including sq ft counts and $0 lines when applicable).
      */
-    private static function syncAreaChargeItems(Invoice $invoice, array $metrics, float $multiplier, ?int $orderServiceId = null): bool
+    public static function buildAreaChargeSpecs(array $metrics, float $multiplier = 1.0, ?string $serviceName = null, bool $includeServiceSuffix = false): array
     {
-        $descriptions = [
-            'fixed' => 'Other Areas fixed charges',
-            'allowance' => 'Other Areas above free allowance',
-        ];
-        $amounts = [
-            'fixed' => round((float) ($metrics['custom_other_charges'] ?? 0) * $multiplier, 2),
-            'allowance' => round((float) ($metrics['excess_other_charge'] ?? 0) * $multiplier, 2),
-        ];
-        $existing = $invoice->items()
+        if (empty($metrics)) {
+            return [];
+        }
+
+        $specs = [];
+        $splitSuffix = $multiplier < 1 ? ' (' . round($multiplier * 100, 1) . '%)' : '';
+        $serviceSuffix = ($includeServiceSuffix && !empty($serviceName)) ? " - {$serviceName}" : '';
+
+        $fixedAmount = round((float) ($metrics['custom_other_charges'] ?? 0) * $multiplier, 2);
+        $fixedSqft = (int) ($metrics['custom_other_footage'] ?? 0);
+        if ($fixedAmount > 0) {
+            $sqftPart = $fixedSqft > 0 ? " ({$fixedSqft} sq ft)" : '';
+            $specs['other_areas_fixed'] = [
+                'type' => 'other_areas_fixed',
+                'description' => "Other Areas fixed charges{$sqftPart}{$serviceSuffix}{$splitSuffix}",
+                'amount' => $fixedAmount,
+                'meta' => ['type' => 'other_areas_fixed', 'sqft' => $fixedSqft],
+            ];
+        }
+
+        $excessAmount = round((float) ($metrics['excess_other_charge'] ?? 0) * $multiplier, 2);
+        $excessSqft = (int) ($metrics['excess_other_footage'] ?? 0);
+        $zeroChargeOtherSqft = (int) ($metrics['zero_charge_other_footage'] ?? 0);
+
+        if ($excessAmount > 0) {
+            $sqftPart = $excessSqft > 0 ? " ({$excessSqft} sq ft)" : '';
+            $specs['other_areas_allowance'] = [
+                'type' => 'other_areas_allowance',
+                'description' => "Other Areas above free allowance{$sqftPart}{$serviceSuffix}{$splitSuffix}",
+                'amount' => $excessAmount,
+                'meta' => ['type' => 'other_areas_allowance', 'sqft' => $excessSqft],
+            ];
+        } elseif ($excessSqft > 0) {
+            $specs['other_areas_allowance'] = [
+                'type' => 'other_areas_allowance',
+                'description' => "Other Areas above free allowance ({$excessSqft} sq ft){$serviceSuffix}{$splitSuffix}",
+                'amount' => 0.0,
+                'meta' => ['type' => 'other_areas_allowance', 'sqft' => $excessSqft],
+            ];
+        } elseif ($zeroChargeOtherSqft > 0) {
+            $specs['other_areas_allowance'] = [
+                'type' => 'other_areas_allowance',
+                'description' => "Other Areas ({$zeroChargeOtherSqft} sq ft){$serviceSuffix}{$splitSuffix}",
+                'amount' => 0.0,
+                'meta' => ['type' => 'other_areas_allowance', 'sqft' => $zeroChargeOtherSqft],
+            ];
+        }
+
+        return $specs;
+    }
+
+    /**
+     * Determine whether an InvoiceItem is an Other Area line item.
+     */
+    private static function isAreaChargeItem($item): bool
+    {
+        if (!$item || !$item->is_extra) {
+            return false;
+        }
+        $metaType = $item->meta['type'] ?? null;
+        if (in_array($metaType, ['other_areas_fixed', 'other_areas_allowance'], true)) {
+            return true;
+        }
+        $desc = (string) ($item->description ?? '');
+        return str_starts_with($desc, 'Other Areas');
+    }
+
+    /**
+     * Resolve the area charge type key ('other_areas_fixed' or 'other_areas_allowance') for an item.
+     */
+    private static function resolveAreaChargeItemType($item): ?string
+    {
+        $metaType = $item->meta['type'] ?? null;
+        if (in_array($metaType, ['other_areas_fixed', 'other_areas_allowance'], true)) {
+            return $metaType;
+        }
+        $desc = (string) ($item->description ?? '');
+        if (str_starts_with($desc, 'Other Areas fixed charges')) {
+            return 'other_areas_fixed';
+        }
+        if (str_starts_with($desc, 'Other Areas')) {
+            return 'other_areas_allowance';
+        }
+        return null;
+    }
+
+    /**
+     * Sync fixed Other Area and allowance-excess (or $0 sq ft) line items on invoices,
+     * attached to the floorplan OrderService.
+     */
+    private static function syncAreaChargeItems(
+        Invoice $invoice,
+        array $metrics,
+        float $multiplier,
+        ?int $orderServiceId = null,
+        ?string $serviceName = null,
+        bool $includeServiceSuffix = false
+    ): bool {
+        $specs = static::buildAreaChargeSpecs($metrics, $multiplier, $serviceName, $includeServiceSuffix);
+
+        $existingItems = $invoice->items()
             ->where('is_extra', true)
-            ->whereIn('description', array_values($descriptions))
+            ->when($orderServiceId !== null, fn($q) => $q->where('order_service_id', $orderServiceId))
             ->get()
-            ->keyBy(function ($item) use ($descriptions) {
-                return array_search($item->description, $descriptions, true);
-            });
+            ->filter(fn($item) => static::isAreaChargeItem($item));
 
+        $existingByType = [];
         $changed = false;
-        foreach ($amounts as $key => $amount) {
-            $item = $existing->get($key);
-            if ($amount <= 0) {
-                if ($item) {
-                    $item->delete();
-                    $changed = true;
-                }
-                continue;
+        foreach ($existingItems as $item) {
+            $type = static::resolveAreaChargeItemType($item);
+            if ($type && !isset($existingByType[$type])) {
+                $existingByType[$type] = $item;
+            } else {
+                // Remove duplicate legacy/unmatched area items
+                $item->delete();
+                $changed = true;
             }
+        }
 
-            $description = $descriptions[$key];
+        // Delete existing area items whose type is no longer present in $specs
+        foreach ($existingByType as $type => $item) {
+            if (!isset($specs[$type])) {
+                $item->delete();
+                $changed = true;
+            }
+        }
+
+        foreach ($specs as $type => $spec) {
+            $item = $existingByType[$type] ?? null;
+            $amount = (float) $spec['amount'];
+            $description = $spec['description'];
+            $meta = $spec['meta'];
+
             if (!$item) {
                 $invoice->items()->create([
                     'order_service_id' => $orderServiceId,
@@ -2358,6 +2486,7 @@ class Invoice extends Model
                     'quantity' => 1,
                     'unit_price' => $amount,
                     'amount' => $amount,
+                    'meta' => $meta,
                 ]);
                 $changed = true;
                 continue;
@@ -2367,6 +2496,12 @@ class Invoice extends Model
             if ((float) $item->unit_price !== $amount || (float) $item->amount !== $amount) {
                 $updates['unit_price'] = $amount;
                 $updates['amount'] = $amount;
+            }
+            if ($item->description !== $description) {
+                $updates['description'] = $description;
+            }
+            if ($item->meta !== $meta) {
+                $updates['meta'] = $meta;
             }
             if ($orderServiceId && $item->order_service_id !== $orderServiceId) {
                 $updates['order_service_id'] = $orderServiceId;
@@ -2378,5 +2513,175 @@ class Invoice extends Model
         }
 
         return $changed;
+    }
+
+    /**
+     * Locate the Matterport / 3D Tour OrderService on an order for a given tour.
+     */
+    public static function findMatterportOrderService(Order $order, $tour = null): ?\App\Models\OrderService
+    {
+        $order->loadMissing(['services.service', 'services.option', 'agent', 'areas', 'property']);
+        $activeServices = $order->services->filter(fn($os) => ($os->status ?? 'active') !== 'cancelled');
+
+        if ($tour) {
+            $tour->loadMissing('links');
+            $linkedServiceId = $tour->links->first(fn($l) => !empty($l->service_id))?->service_id;
+            if ($linkedServiceId) {
+                $matched = $activeServices->firstWhere('service_id', $linkedServiceId);
+                if ($matched) {
+                    return $matched;
+                }
+            }
+        }
+
+        return $activeServices->first(function ($os) {
+            $name = strtolower($os->service->name ?? $os->custom ?? '');
+            return str_contains($name, 'matterport')
+                || str_contains($name, '3d tour')
+                || str_contains($name, '3d floor')
+                || str_contains($name, 'virtual tour');
+        });
+    }
+
+    /**
+     * Resolve the winning discount applicable to a Matterport hosting renewal invoice,
+     * mirroring the winning discount applied to the order's Matterport service.
+     */
+    public static function resolveMatterportRenewalDiscount(Order $order, $tour, float $renewalAmount): ?array
+    {
+        if ($renewalAmount <= 0) {
+            return null;
+        }
+
+        $matterportOs = static::findMatterportOrderService($order, $tour);
+        if (!$matterportOs) {
+            return null;
+        }
+
+        $winner = static::resolveServiceWinningDiscount($order, $matterportOs, 1.0);
+        if (!$winner) {
+            return null;
+        }
+
+        $type = $winner['type'] ?? '';
+        $origSvcAmt = (float) static::getEffectiveServiceAmount($order, $matterportOs);
+        $origDiscAmt = abs((float) ($winner['amount'] ?? 0));
+
+        $discountAmount = 0.0;
+        $isPercentage = false;
+        $rate = null;
+
+        if ($type === 'package_discount') {
+            $packageInfo = $order->meta['applied_package'] ?? [];
+            $discountType = $packageInfo['discount_type'] ?? 'percentage';
+            if ($discountType !== 'dollar') {
+                $pct = (float) ($packageInfo['package_discount_percentage'] ?? $packageInfo['package_discount'] ?? 0);
+                if ($pct > 0) {
+                    $isPercentage = true;
+                    $rate = $pct;
+                    $discountAmount = round($renewalAmount * ($pct / 100), 2);
+                }
+            }
+            if ($discountAmount <= 0 && $origSvcAmt > 0 && $origDiscAmt > 0) {
+                $discountAmount = round($renewalAmount * ($origDiscAmt / $origSvcAmt), 2);
+            }
+        } elseif ($type === 'agent_discount') {
+            $isPct = filter_var($winner['is_percentage'] ?? true, FILTER_VALIDATE_BOOLEAN);
+            $r = (float) ($winner['rate'] ?? 0);
+            if ($isPct && $r > 0) {
+                $isPercentage = true;
+                $rate = $r;
+                $discountAmount = round($renewalAmount * ($r / 100), 2);
+            } elseif ($r > 0) {
+                $discountAmount = min($renewalAmount, round($r, 2));
+            }
+        } elseif ($type === 'code_discount') {
+            if ($origSvcAmt > 0 && $origDiscAmt > 0) {
+                $effectiveRatio = $origDiscAmt / $origSvcAmt;
+                $discountAmount = round($renewalAmount * $effectiveRatio, 2);
+                $rate = round($effectiveRatio * 100, 2);
+            }
+        }
+
+        $discountAmount = min($renewalAmount, max(0.0, round($discountAmount, 2)));
+        if ($discountAmount <= 0) {
+            return null;
+        }
+
+        [$hasGst, $hasPst] = $matterportOs->service
+            ? \App\Http\Controllers\Api\InvoiceController::resolveServiceTaxFlags($matterportOs->service, $order->organization_id)
+            : [true, false];
+
+        return [
+            'type' => $type,
+            'amount' => $discountAmount,
+            'description' => $winner['description'] ?? 'Discount',
+            'is_percentage' => $isPercentage,
+            'rate' => $rate,
+            'effective_ratio' => $renewalAmount > 0 ? round($discountAmount / $renewalAmount, 6) : 0.0,
+            'package_id' => $winner['package_id'] ?? null,
+            'gst_enabled' => $hasGst,
+            'pst_enabled' => $hasPst,
+        ];
+    }
+
+    /**
+     * Create, update, or remove the discount line item on a Matterport renewal invoice.
+     */
+    public static function syncMatterportRenewalDiscount(Invoice $invoice, Order $order, $tour, float $renewalAmount): ?array
+    {
+        $discount = static::resolveMatterportRenewalDiscount($order, $tour, $renewalAmount);
+
+        $existingDiscountItems = $invoice->items()
+            ->where('is_extra', true)
+            ->get()
+            ->filter(function ($item) {
+                $type = $item->meta['type'] ?? null;
+                $desc = $item->description ?? '';
+                return in_array($type, ['package_discount', 'agent_discount', 'code_discount'], true)
+                    || str_starts_with($desc, 'Package Discount')
+                    || str_starts_with($desc, 'Agent Discount')
+                    || str_starts_with($desc, 'Coupon Discount');
+            })
+            ->values();
+
+        if (!$discount) {
+            foreach ($existingDiscountItems as $item) {
+                $item->delete();
+            }
+            return null;
+        }
+
+        $negAmt = -abs((float) $discount['amount']);
+        $hasGst = (bool) ($discount['gst_enabled'] ?? true);
+        $hasPst = (bool) ($discount['pst_enabled'] ?? false);
+
+        $payload = [
+            'order_service_id' => null,
+            'description' => $discount['description'],
+            'quantity' => 1,
+            'unit_price' => $negAmt,
+            'amount' => $negAmt,
+            'is_extra' => true,
+            'gst_enabled' => $hasGst,
+            'pst_enabled' => $hasPst,
+            'meta' => [
+                'type' => $discount['type'],
+                'package_id' => $discount['package_id'] ?? null,
+                'gst_applicable_amount' => $hasGst ? $negAmt : 0.0,
+                'pst_applicable_amount' => $hasPst ? $negAmt : 0.0,
+            ],
+        ];
+
+        if ($existingDiscountItems->isNotEmpty()) {
+            $existingDiscountItems->first()->update($payload);
+            foreach ($existingDiscountItems->slice(1) as $extra) {
+                $extra->delete();
+            }
+        } else {
+            $invoice->items()->create($payload);
+        }
+
+        return $discount;
     }
 }

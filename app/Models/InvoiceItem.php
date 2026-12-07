@@ -25,6 +25,7 @@ class InvoiceItem extends Model
         'pst_amount',
         'gst_enabled',
         'pst_enabled',
+        'meta',
     ];
 
     protected $casts = [
@@ -37,6 +38,7 @@ class InvoiceItem extends Model
         'tax_amount' => 'decimal:2',
         'gst_amount' => 'decimal:2',
         'pst_amount' => 'decimal:2',
+        'meta' => 'array',
     ];
 
     public function invoice(): BelongsTo

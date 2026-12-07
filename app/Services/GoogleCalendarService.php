@@ -534,6 +534,11 @@ class GoogleCalendarService
                         ['method' => 'popup', 'minutes' => 30],
                     ],
                 ],
+                'extendedProperties' => [
+                    'private' => [
+                        'bcf_platform_event' => 'true',
+                    ],
+                ],
             ];
 
             if (!empty($eventData['location'])) {
@@ -608,6 +613,13 @@ class GoogleCalendarService
                 $end->setTimeZone($tz);
                 $event->setEnd($end);
             }
+
+            // Ensure platform-created/updated events are tagged so they are never treated as external events
+            $extProps = $event->getExtendedProperties() ?: new \Google\Service\Calendar\EventExtendedProperties();
+            $privateProps = $extProps->getPrivate() ?: [];
+            $privateProps['bcf_platform_event'] = 'true';
+            $extProps->setPrivate($privateProps);
+            $event->setExtendedProperties($extProps);
 
             $calendarService->events->update($calendarId, $eventId, $event);
             return true;
@@ -730,7 +742,11 @@ class GoogleCalendarService
                     continue;
                 }
 
-                // Filter out BCFloor order events by default so they do not duplicate internal bookings
+                // Filter out BCFloor platform-created and order events by default so they do not duplicate internal bookings
+                $privateProps = $event->getExtendedProperties()?->getPrivate() ?? [];
+                if (($options['exclude_platform_events'] ?? true) && (($privateProps['bcf_platform_event'] ?? null) === 'true')) {
+                    continue;
+                }
                 $eventSummary = $event->getSummary() ?? '';
                 if (($options['exclude_order_events'] ?? true) && preg_match('/^Order\s*#\d+/i', $eventSummary)) {
                     continue;

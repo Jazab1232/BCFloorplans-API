@@ -2265,9 +2265,12 @@ class TourController extends Controller
                 'links', 
                 'links.service', 
                 'orders', 
-                'orders.agent:id,uuid,first_name,last_name,email,primary_phone', 
-                'orders.property:id,uuid,address,city,province',
+                'orders.agent:id,uuid,first_name,last_name,email,primary_phone,agent_discount', 
+                'orders.property:id,uuid,address,city,province,country',
                 'orders.organization:id,name,uuid',
+                'orders.services.service',
+                'orders.services.option',
+                'orders.areas',
                 'renewals.agent:id,uuid,first_name,last_name',
                 'renewals.invoice:id,uuid,invoice_number,status,total,subtotal,tax_amount,due_date'
             ])->orderBy('created_at', 'desc')->get();
@@ -2313,6 +2316,9 @@ class TourController extends Controller
                 $tour->computed_expiry_date = $expiryDate ? $expiryDate->toDateString() : null;
                 $tour->days_remaining = $daysRemaining;
                 $tour->hosting_status = $computedStatus;
+                $tour->matterport_discount = $tour->orders
+                    ? Invoice::resolveMatterportRenewalDiscount($tour->orders, $tour, 100.0)
+                    : null;
                 return $tour;
             });
 
@@ -2500,8 +2506,8 @@ class TourController extends Controller
                     $existingInvoice->update($invoiceData);
                     $invoice = $existingInvoice;
 
-                    // Update existing line item
-                    $item = $invoice->items()->first();
+                    // Update existing base renewal line item
+                    $item = $invoice->items()->where('is_extra', false)->first() ?? $invoice->items()->first();
                     $propertyAddress = $order->property_address ?? ($order->property ? $order->property->address : '');
                     if ($item) {
                         $item->update([
@@ -2509,6 +2515,9 @@ class TourController extends Controller
                             'quantity' => 1,
                             'unit_price' => $amount,
                             'amount' => $amount,
+                            'is_extra' => false,
+                            'gst_enabled' => true,
+                            'pst_enabled' => false,
                             'tax_amount' => $taxCalc['total_tax_amount'],
                             'gst_amount' => $taxCalc['gst_amount'],
                         ]);
@@ -2518,6 +2527,9 @@ class TourController extends Controller
                             'quantity' => 1,
                             'unit_price' => $amount,
                             'amount' => $amount,
+                            'is_extra' => false,
+                            'gst_enabled' => true,
+                            'pst_enabled' => false,
                             'tax_amount' => $taxCalc['total_tax_amount'],
                             'gst_amount' => $taxCalc['gst_amount'],
                         ]);
@@ -2532,8 +2544,23 @@ class TourController extends Controller
                         'quantity' => 1,
                         'unit_price' => $amount,
                         'amount' => $amount,
+                        'is_extra' => false,
+                        'gst_enabled' => true,
+                        'pst_enabled' => false,
                         'tax_amount' => $taxCalc['total_tax_amount'],
                         'gst_amount' => $taxCalc['gst_amount'],
+                    ]);
+                }
+
+                Invoice::syncMatterportRenewalDiscount($invoice, $order, $tour, $amount);
+                $invoice->recalculateTotals();
+                $invoice->refresh();
+
+                if ($isPaid) {
+                    $invoice->update([
+                        'paid_amount' => $invoice->total,
+                        'status' => 'paid',
+                        'paid_at' => now(),
                     ]);
                 }
             }
@@ -2604,7 +2631,7 @@ class TourController extends Controller
                     'previous_expiry_date' => $currentExpiry ? $currentExpiry->toDateString() : $existingRenewal->previous_expiry_date,
                     'new_expiry_date' => $newExpiryDate->toDateString(),
                     'duration_months' => $durationMonths,
-                    'amount' => $amount,
+                    'amount' => $invoice ? (float) $invoice->subtotal : $amount,
                     'payment_status' => $isPaid ? 'PAID' : 'PENDING',
                     'payment_method' => $paymentMethod,
                     'notes' => $notes ?: $existingRenewal->notes,
@@ -2620,7 +2647,7 @@ class TourController extends Controller
                     'previous_expiry_date' => $currentExpiry ? $currentExpiry->toDateString() : null,
                     'new_expiry_date' => $newExpiryDate->toDateString(),
                     'duration_months' => $durationMonths,
-                    'amount' => $amount,
+                    'amount' => $invoice ? (float) $invoice->subtotal : $amount,
                     'payment_status' => $isPaid ? 'PAID' : 'PENDING',
                     'payment_method' => $paymentMethod,
                     'renewed_by_type' => $user ? ($user->role ? $user->role->name : 'admin') : 'admin',

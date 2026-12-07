@@ -143,7 +143,7 @@ class VendorController extends Controller
                         );
                     });
 
-                    // Filter out internal BCFloor order events so they don't duplicate bookings
+                    // Filter out internal BCFloor platform events so they don't duplicate bookings
                     if (is_array($events)) {
                         $knownOrderEventIds = \App\Models\OrderSlot::where('vendor_id', $vendor->id)
                             ->whereNotNull('google_event_id')
@@ -157,8 +157,22 @@ class VendorController extends Controller
                             if (!empty($ev['summary']) && preg_match('/^Order\s*#\d+/i', $ev['summary'])) {
                                 return false;
                             }
+                            $desc = (string) ($ev['description'] ?? '');
+                            if ($desc !== '') {
+                                if (str_contains($desc, 'Time slot blocked - not available for bookings')) {
+                                    return false;
+                                }
+                                if (str_contains($desc, 'Service: ') && str_contains($desc, 'Address: ') && (str_contains($desc, 'Agent Name: ') || str_contains($desc, 'Agent Phone: '))) {
+                                    return false;
+                                }
+                            }
                             return true;
                         }));
+
+                        $events = array_map(function ($ev) {
+                            $ev['is_external'] = true;
+                            return $ev;
+                        }, $events);
                     }
 
                     // Privacy check: sanitize summary and description for non-admin and non-self users (e.g. Agents)

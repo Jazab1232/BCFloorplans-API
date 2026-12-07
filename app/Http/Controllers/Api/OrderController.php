@@ -3817,10 +3817,13 @@ private function createOrderNotification($order, array $changes)
                 },
             ]);
 
+            $authUser = auth('api')->user() ?: auth('vendor-api')->user();
+            $isAdminOrVendor = $authUser instanceof \App\Models\User || $authUser instanceof \App\Models\Vendor;
+
             $isPaidOrder = $order->payment_status === 'PAID' || (bool) $order->release_media_before_payment;
             foreach ($order->tours as $tour) {
                 if ($tour->links) {
-                    $tour->links->transform(function ($link) use ($isPaidOrder, $order) {
+                    $tour->links->transform(function ($link) use ($isAdminOrVendor, $isPaidOrder, $order) {
                         $isRevoked = false;
                         if ($link->service_id && $order) {
                             $orderService = \App\Models\OrderService::where('order_id', $order->id)
@@ -3832,7 +3835,7 @@ private function createOrderNotification($order, array $changes)
                         }
 
                         $isPaid = !$isRevoked && ($isPaidOrder || (bool) $link->is_paid);
-                        if (!$isPaid) {
+                        if (!$isAdminOrVendor && !$isPaid) {
                             $link->link = null;
                         }
                         return $link;

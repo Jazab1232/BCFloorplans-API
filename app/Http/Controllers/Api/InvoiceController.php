@@ -796,17 +796,24 @@ class InvoiceController extends Controller
                     $allowedServiceIds = $invoice->items()->where('is_extra', false)->pluck('order_service_id')->toArray();
                 }
 
-                // Clear old extra media items — preserve all discount line items (package, agent, code)
-                // so that syncOrderInvoices (called below) can re-evaluate the winning discount correctly.
+                // Clear old extra media items — preserve all discount and area charge line items
+                // so that syncOrderInvoices (called below) can re-evaluate them cleanly.
                 $invoice->items()
                     ->where('is_extra', true)
                     ->where(function($q) {
                         $q->whereNull('meta')
-                          ->orWhereNotIn('meta->type', ['package_discount', 'agent_discount', 'code_discount']);
+                          ->orWhereNotIn('meta->type', [
+                              'package_discount',
+                              'agent_discount',
+                              'code_discount',
+                              'other_areas_fixed',
+                              'other_areas_allowance',
+                          ]);
                     })
                     ->where('description', 'not like', 'Package Discount%')
                     ->where('description', 'not like', 'Agent Discount%')
                     ->where('description', 'not like', 'Coupon Discount%')
+                    ->where('description', 'not like', 'Other Areas%')
                     ->delete();
 
                 // Insert new extra items
