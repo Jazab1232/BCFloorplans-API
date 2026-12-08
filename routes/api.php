@@ -29,6 +29,7 @@ use App\Http\Controllers\Api\BillingController;
 use App\Http\Controllers\Api\PackageController;
 use App\Http\Controllers\Api\QuickBooksController;
 use App\Http\Controllers\Api\QbSyncLogController;
+use App\Http\Controllers\Api\MlsSyncLogController;
 use App\Http\Controllers\Api\SettingsController;
 use App\Http\Controllers\Api\GoogleCalendarController;
 use App\Http\Controllers\Api\OrganizationController;
@@ -52,10 +53,6 @@ use App\Http\Controllers\Api\BrandingController;
 Route::get('domains/resolve', [DomainController::class, 'resolve']);
 
 Route::post("register", [AuthController::class, 'register'])->middleware('throttle:10,1');
-Route::get("test/ftp-sync/{fileId}", [TourController::class, 'testFtpSync']);
-Route::get("test/mls-list", [TourController::class, 'listMlsFiles']);
-Route::get("test/mls-check/{fileId}", [TourController::class, 'checkMlsFile']);
-Route::post("tours/{tourId}/sync-mls", [TourController::class, 'syncTourToMls']);
 Route::get("login", [AuthController::class, 'loginForm'])->name('login');
 Route::post("login", [AuthController::class, 'login'])->middleware('throttle:10,1');
 Route::post("forgot-password", [AuthController::class, 'forgotPassword'])->middleware(['resolve.org', 'throttle:5,1']);
@@ -120,6 +117,15 @@ Route::group(["middleware" => ["auth.any:api,agent-api,subaccount-api,vendor-api
     Route::get('/quickbooks/customers', [QuickBooksController::class, 'createCustomer']);
     Route::get('/vendor/fetch-mls-data', [VendorController::class, 'fetchMlsData']);
     Route::get('/vendor/tour-media-settings', [TourController::class, 'getTourSettingsByVendor']);
+
+    // MLS FTP/SFTP sync & admin diagnostics (authenticated)
+    Route::get("test/ftp-sync/{fileId}", [TourController::class, 'testFtpSync']);
+    Route::get("test/mls-list", [TourController::class, 'listMlsFiles']);
+    Route::get("test/mls-check/{fileId}", [TourController::class, 'checkMlsFile']);
+    Route::post("tours/{tourId}/sync-mls", [TourController::class, 'syncTourToMls']);
+    Route::get('mls/sync-logs', [MlsSyncLogController::class, 'index']);
+    Route::get('mls/sync-logs/{uuid}', [MlsSyncLogController::class, 'show']);
+    Route::get('tours/{tourId}/mls-sync-logs', [MlsSyncLogController::class, 'forTour']);
 
     //vendor portfolio image routes
     Route::delete('/vendor/{vendorUuid}/portfolio-images', [VendorController::class, 'deleteAllPortfolioImages']);

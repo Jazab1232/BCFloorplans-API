@@ -63,7 +63,7 @@ return [
 
         'mls_ftp' => [
             'driver' => env('MLS_FTP_DRIVER', 'sftp'), // ftp or sftp
-            'host' => env('MLS_FTP_HOST'),
+            'host' => preg_replace('#^https?://#i', '', trim((string) env('MLS_FTP_HOST', ''))),
             'username' => env('MLS_FTP_USERNAME'),
             'password' => env('MLS_FTP_PASSWORD'),
             'port' => intval(env('MLS_FTP_PORT', 22)),
@@ -73,6 +73,17 @@ return [
             // 'privateKey' => env('MLS_FTP_PRIVATE_KEY'), // For SFTP if needed
             // 'passphrase' => env('MLS_FTP_PASSPHRASE'), // For SFTP if needed
             'timeout' => 30,
+            'throw' => true,
+            'allowed_numbers' => array_values(array_filter(array_map(
+                fn ($v) => strtoupper(trim($v)),
+                explode(',', (string) env('MLS_ALLOWED_NUMBERS', ''))
+            ))),
+            'mls_regex' => env('MLS_NUMBER_REGEX', '/^[RC]\d{7}$/'),
+            'max_file_bytes' => 15 * 1024 * 1024,
+            'min_width' => 640,
+            'min_height' => 480,
+            'max_width' => 3072,
+            'max_height' => 2304,
         ],
 
     ],

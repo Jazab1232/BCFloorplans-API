@@ -49,91 +49,219 @@ class FtpSyncService
     }
 
     /**
-     * Sync a single file to FTP/SFTP.
+     * Validate MLS number against configured FVREB/board format regex.
      */
+    public function isValidMlsFormat(string $mlsNumber): bool
+    {
+        $regex = (string) config('filesystems.disks.mls_ftp.mls_regex', '/^[RC]\d{7}$/');
+        return preg_match($regex, strtoupper(trim($mlsNumber))) === 1;
+    }
+
+    /**
+     * Determine whether a TourFile is an eligible non-panoramic, non-floorplan photo for MLS sync.
+     */
+    public function isEligiblePhoto(TourFile $file): bool
+    {
+        if ($file->type !== 'photo' || (bool) $file->is_hidden) {
+            return false;
+        }
+
+        $haystack = strtolower(implode(' ', array_filter([
+            $file->subtype,
+            $file->name,
+            $file->file_path,
+            $file->service?->name,
+            $file->service?->category?->name,
+        ])));
+
+        foreach (['360', 'panorama', 'pano', 'floor_plan', 'floorplan', 'floor plan'] as $excluded) {
+            if (str_contains($haystack, $excluded)) {
+                return false;
+            }
+        }
+
+        if (str_ends_with(strtolower((string) $file->file_path), '.pdf')) {
+            return false;
+        }
+
+        return true;
+    }
+
     /**
      * Sync a single file to FTP/SFTP with Paragon naming convention.
      */
     public function syncFile(TourFile $file, string $mlsNumber, int $index): bool
     {
+        return $this->syncFileDetailed($file, $mlsNumber, $index)['ok'];
+    }
+
+    /**
+     * Sync a single photo to FTP/SFTP with full Paragon spec enforcement and metadata return.
+     *
+     * @return array{ok: bool, remote_path: ?string, bytes: ?int, width: ?int, height: ?int, reason: ?string}
+     */
+    public function syncFileDetailed(TourFile $file, string $mlsNumber, int $index): array
+    {
+        $cleanMls = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $mlsNumber));
         Log::info('[FTP] Sync started', [
             'tour_file_id' => $file->id,
-            'mls_number' => $mlsNumber,
+            'mls_number' => $cleanMls,
             'index' => $index,
             'db_path' => $file->file_path,
         ]);
 
-        /** ----------------------------
-         * 1️⃣ S3 file validation
-         * ---------------------------- */
-        if (!Storage::disk('s3')->exists($file->file_path)) {
-            Log::error('[FTP] S3 file NOT FOUND', ['path' => $file->file_path]);
-            return false;
+        if (!$this->isEligiblePhoto($file)) {
+            $reason = 'File is not an eligible MLS photo (excluded type, panorama, or floor plan).';
+            Log::warning('[FTP] Ineligible file skipped', ['tour_file_id' => $file->id, 'reason' => $reason]);
+            return ['ok' => false, 'remote_path' => null, 'bytes' => null, 'width' => null, 'height' => null, 'reason' => $reason];
         }
 
-        /** ----------------------------
-         * 2️⃣ Resolve FTP disk
-         * ---------------------------- */
+        if ($cleanMls === '' || !$this->isValidMlsFormat($cleanMls)) {
+            $reason = "Invalid MLS number format: {$mlsNumber}";
+            Log::error('[FTP] Invalid MLS number format', ['tour_file_id' => $file->id, 'mls_number' => $mlsNumber]);
+            return ['ok' => false, 'remote_path' => null, 'bytes' => null, 'width' => null, 'height' => null, 'reason' => $reason];
+        }
+
+        if (!Storage::disk('s3')->exists($file->file_path)) {
+            $reason = 'Source S3 file not found.';
+            Log::error('[FTP] S3 file NOT FOUND', ['path' => $file->file_path]);
+            return ['ok' => false, 'remote_path' => null, 'bytes' => null, 'width' => null, 'height' => null, 'reason' => $reason];
+        }
+
         try {
             $ftp = Storage::disk($this->diskName);
         } catch (Throwable $e) {
             Log::critical('[FTP] FTP disk resolution FAILED', ['error' => $e->getMessage()]);
-            return false;
+            return ['ok' => false, 'remote_path' => null, 'bytes' => null, 'width' => null, 'height' => null, 'reason' => $e->getMessage()];
         }
 
-        /** ----------------------------
-         * 3️⃣ Build remote path (Paragon: MLS#-Index.jpg)
-         * ---------------------------- */
-        $extension = pathinfo($file->file_path, PATHINFO_EXTENSION) ?: 'jpg';
-        $remotePath = "{$mlsNumber}-{$index}.{$extension}";
+        // Photos are always encoded as JPEG, so always use .jpg extension
+        $remotePath = "{$cleanMls}-{$index}.jpg";
 
-        /** ----------------------------
-         * 4️⃣ Prepare Content (with Paragon Resolution limits)
-         * ---------------------------- */
         $uploadStream = null;
+        $tempOriginal = null;
         $tempResized = null;
-        $maxMlsW = 3072; // Paragon Max
-        $maxMlsH = 2304; // Paragon Max
+
+        $minW = (int) config('filesystems.disks.mls_ftp.min_width', 640);
+        $minH = (int) config('filesystems.disks.mls_ftp.min_height', 480);
+        $maxW = (int) config('filesystems.disks.mls_ftp.max_width', 3072);
+        $maxH = (int) config('filesystems.disks.mls_ftp.max_height', 2304);
+        $maxBytes = (int) config('filesystems.disks.mls_ftp.max_file_bytes', 15 * 1024 * 1024);
 
         try {
-            if ($file->type === 'photo') {
-                Log::info('[FTP] Processing image for Paragon limits', ['max' => "{$maxMlsW}x{$maxMlsH}"]);
+            $tempOriginal = tempnam(sys_get_temp_dir(), 's3_orig_');
+            $s3Stream = Storage::disk('s3')->readStream($file->file_path);
+            if ($s3Stream === null) {
+                throw new \RuntimeException('Unable to open S3 read stream.');
+            }
+            file_put_contents($tempOriginal, $s3Stream);
+            if (is_resource($s3Stream)) {
+                fclose($s3Stream);
+            }
 
-                $tempOriginal = tempnam(sys_get_temp_dir(), 's3_orig_');
-                $s3Stream = Storage::disk('s3')->readStream($file->file_path);
-                file_put_contents($tempOriginal, $s3Stream);
-                if (is_resource($s3Stream)) fclose($s3Stream);
+            $img = Image::read($tempOriginal);
+            $origWidth = $img->width();
+            $origHeight = $img->height();
 
-                $img = Image::read($tempOriginal);
-                
-                // Enforce Paragon dimensions
-                if ($img->width() > $maxMlsW || $img->height() > $maxMlsH) {
-                    $img->scaleDown(width: $maxMlsW, height: $maxMlsH);
+            if ($origWidth < $minW || $origHeight < $minH) {
+                $reason = "Image resolution {$origWidth}x{$origHeight} is below Paragon minimum {$minW}x{$minH}.";
+                Log::warning('[FTP] Image rejected below min resolution', [
+                    'tour_file_id' => $file->id,
+                    'width' => $origWidth,
+                    'height' => $origHeight,
+                ]);
+                return ['ok' => false, 'remote_path' => $remotePath, 'bytes' => null, 'width' => $origWidth, 'height' => $origHeight, 'reason' => $reason];
+            }
+
+            if ($origWidth > $maxW || $origHeight > $maxH) {
+                $img->scaleDown(width: $maxW, height: $maxH);
+            }
+
+            $finalWidth = $img->width();
+            $finalHeight = $img->height();
+
+            $tempResized = tempnam(sys_get_temp_dir(), 'mls_upload_');
+            $qualities = array_values(array_unique([$this->mlsQuality, 85, 80, 75, 70, 65]));
+            $encodedBytes = 0;
+
+            foreach ($qualities as $quality) {
+                $img->toJpeg((int) $quality)->save($tempResized);
+                clearstatcache(true, $tempResized);
+                $encodedBytes = (int) filesize($tempResized);
+                if ($encodedBytes <= $maxBytes) {
+                    break;
                 }
+            }
 
-                $tempResized = tempnam(sys_get_temp_dir(), 'mls_upload_');
-                $img->toJpeg($this->mlsQuality)->save($tempResized);
-                
-                @unlink($tempOriginal);
-                $uploadStream = fopen($tempResized, 'r');
-            } else {
-                $uploadStream = Storage::disk('s3')->readStream($file->file_path);
+            if ($encodedBytes <= 0 || $encodedBytes > $maxBytes) {
+                $reason = 'Encoded JPEG exceeds Paragon 15MB file size limit.';
+                Log::warning('[FTP] Image rejected over max file size', [
+                    'tour_file_id' => $file->id,
+                    'bytes' => $encodedBytes,
+                    'max_bytes' => $maxBytes,
+                ]);
+                return ['ok' => false, 'remote_path' => $remotePath, 'bytes' => $encodedBytes, 'width' => $finalWidth, 'height' => $finalHeight, 'reason' => $reason];
+            }
+
+            $uploadStream = fopen($tempResized, 'rb');
+            if ($uploadStream === false) {
+                throw new \RuntimeException('Unable to open encoded JPEG for upload.');
             }
 
             $ftp->put($remotePath, $uploadStream);
-            Log::info('[FTP] Upload SUCCESS', ['remote_path' => $remotePath]);
-            return true;
 
+            Log::info('[FTP] Upload SUCCESS', [
+                'remote_path' => $remotePath,
+                'bytes' => $encodedBytes,
+                'width' => $finalWidth,
+                'height' => $finalHeight,
+            ]);
+
+            return [
+                'ok' => true,
+                'remote_path' => $remotePath,
+                'bytes' => $encodedBytes,
+                'width' => $finalWidth,
+                'height' => $finalHeight,
+                'reason' => null,
+            ];
         } catch (Throwable $e) {
             Log::error('[FTP] Upload FAILED', [
                 'remote_path' => $remotePath,
-                'error' => $e->getMessage()
+                'error' => $e->getMessage(),
             ]);
-            return false;
+            return [
+                'ok' => false,
+                'remote_path' => $remotePath,
+                'bytes' => null,
+                'width' => null,
+                'height' => null,
+                'reason' => $e->getMessage(),
+            ];
         } finally {
-            if (is_resource($uploadStream)) fclose($uploadStream);
-            if ($tempResized && file_exists($tempResized)) @unlink($tempResized);
+            if (is_resource($uploadStream)) {
+                fclose($uploadStream);
+            }
+            if ($tempOriginal && file_exists($tempOriginal)) {
+                @unlink($tempOriginal);
+            }
+            if ($tempResized && file_exists($tempResized)) {
+                @unlink($tempResized);
+            }
         }
+    }
+
+    /**
+     * Check whether an MLS number is permitted by the configured allowlist (if set).
+     */
+    public function isMlsNumberAllowed(string $mlsNumber): bool
+    {
+        $allowed = config('filesystems.disks.mls_ftp.allowed_numbers', []);
+        if (empty($allowed)) {
+            return true;
+        }
+
+        return in_array(strtoupper(trim($mlsNumber)), $allowed, true);
     }
 
     /**
@@ -141,30 +269,53 @@ class FtpSyncService
      */
     public function syncVirtualTour(Tour $tour, string $mlsNumber): bool
     {
+        return $this->syncVirtualTourDetailed($tour, $mlsNumber)['ok'];
+    }
+
+    /**
+     * Sync Virtual Tour links as a .txt file with detailed outcome.
+     *
+     * @return array{ok: bool, skipped: bool, urls: string[], remote_path: ?string, error: ?string}
+     */
+    public function syncVirtualTourDetailed(Tour $tour, string $mlsNumber): array
+    {
         Log::info('[FTP] Syncing Virtual Tour .txt', ['tour_id' => $tour->id, 'mls' => $mlsNumber]);
 
         try {
-            $links = $tour->links()->where('is_publish', true)->get();
-            if ($links->isEmpty()) {
-                Log::warning('[FTP] No published links found for tour', ['tour_id' => $tour->id]);
-                // return true; // Nothing to sync, but not a failure
+            $links = $tour->links()
+                ->where('type', 'unbranded')
+                ->where('is_admin_approved', true)
+                ->where(function ($q) {
+                    $q->whereNull('is_hidden')->orWhere('is_hidden', false);
+                })
+                ->where(function ($q) {
+                    $q->whereNull('expiry_date')->orWhere('expiry_date', '>', now());
+                })
+                ->orderBy('sort_order', 'asc')
+                ->get();
+
+            $validUrls = $links
+                ->pluck('link')
+                ->map(fn ($url) => trim((string) $url))
+                ->filter(fn ($url) => $url !== '' && filter_var($url, FILTER_VALIDATE_URL) !== false && preg_match('#^https?://#i', $url) === 1)
+                ->values()
+                ->all();
+
+            if (empty($validUrls)) {
+                Log::info('[FTP] No eligible unbranded virtual tour links found; skipping .txt upload', ['tour_id' => $tour->id]);
+                return ['ok' => true, 'skipped' => true, 'urls' => [], 'remote_path' => null, 'error' => null];
             }
 
-            // Create content: one URL per line
-            $content = "";
-            foreach ($links as $link) {
-                $content .= $link->link . PHP_EOL;
-            }
-
+            $content = implode("\n", $validUrls);
             $remotePath = "{$mlsNumber}.txt";
             $ftp = Storage::disk($this->diskName);
             $ftp->put($remotePath, $content);
 
             Log::info('[FTP] Virtual Tour .txt Upload SUCCESS', ['remote_path' => $remotePath]);
-            return true;
+            return ['ok' => true, 'skipped' => false, 'urls' => $validUrls, 'remote_path' => $remotePath, 'error' => null];
         } catch (Throwable $e) {
             Log::error('[FTP] Virtual Tour .txt Upload FAILED', ['error' => $e->getMessage()]);
-            return false;
+            return ['ok' => false, 'skipped' => false, 'urls' => [], 'remote_path' => null, 'error' => $e->getMessage()];
         }
     }
 
@@ -182,7 +333,7 @@ class FtpSyncService
 
         // Clean name (Paragon/FTP standard: No spaces or special chars)
         $clean = preg_replace('/[^A-Za-z0-9]/', '', $mls);
-        return !empty($clean) ? $clean : null;
+        return !empty($clean) ? strtoupper($clean) : null;
     }
 
     /**
@@ -198,15 +349,29 @@ class FtpSyncService
         $results = [
             'success' => [],
             'failed' => [],
+            'uploaded' => [],
+            'errors' => [],
         ];
 
         $index = 1;
         foreach ($files as $file) {
-            if ($this->syncFile($file, $mlsNumber, $index)) {
+            $outcome = $this->syncFileDetailed($file, $mlsNumber, $index);
+            if ($outcome['ok']) {
                 $results['success'][] = $file->id;
+                $results['uploaded'][] = [
+                    'tour_file_id' => $file->id,
+                    'remote_path' => $outcome['remote_path'],
+                    'bytes' => $outcome['bytes'],
+                    'width' => $outcome['width'],
+                    'height' => $outcome['height'],
+                ];
                 $index++;
             } else {
                 $results['failed'][] = $file->id;
+                $results['errors'][] = [
+                    'tour_file_id' => $file->id,
+                    'reason' => $outcome['reason'] ?? 'Upload failed.',
+                ];
             }
         }
 

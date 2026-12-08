@@ -2,7 +2,11 @@
 
 namespace App\Providers;
 
+use App\Services\MediaSync\PhpseclibV4SftpAdapter;
+use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\ServiceProvider;
+use League\Flysystem\Filesystem;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -20,6 +24,11 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        //
+        Storage::extend('sftp', function ($app, array $config) {
+            $adapter = new PhpseclibV4SftpAdapter($config);
+            $filesystem = new Filesystem($adapter, $config);
+
+            return new FilesystemAdapter($filesystem, $adapter, $config);
+        });
     }
 }

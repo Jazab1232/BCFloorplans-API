@@ -9,6 +9,8 @@ use App\Models\TourFile;
 use App\Models\TourLink;
 use App\Models\TourSnapshot;
 use App\Models\Order;
+use App\Models\Property;
+use App\Models\MlsSyncLog;
 use App\Models\OrderService;
 use App\Models\Service;
 use App\Models\Agent;
@@ -50,6 +52,11 @@ class TourController extends Controller
     public function listMlsFiles(Request $request): JsonResponse
     {
         try {
+            $user = auth()->user() ?: $request->user();
+            if (!$user || !($user instanceof \App\Models\User)) {
+                return response()->json(['success' => false, 'message' => 'Forbidden. Admin access required.'], 403);
+            }
+
             $path = $request->query('path', '/');
             $disk = Storage::disk('mls_ftp');
             
@@ -74,9 +81,14 @@ class TourController extends Controller
         }
     }
 
-    public function checkMlsFile(string $fileId): JsonResponse
+    public function checkMlsFile(Request $request, string $fileId): JsonResponse
     {
         try {
+            $user = auth()->user() ?: $request->user();
+            if (!$user || !($user instanceof \App\Models\User)) {
+                return response()->json(['success' => false, 'message' => 'Forbidden. Admin access required.'], 403);
+            }
+
             $file = TourFile::findOrFail($fileId);
             $remoteName = basename($file->file_path);
             $disk = Storage::disk('mls_ftp');
@@ -102,7 +114,29 @@ class TourController extends Controller
     public function syncTourToMls(Request $request, string $tourId): JsonResponse
     {
         try {
-            $query = Tour::with(['orders.property']);
+            $user = auth()->user() ?: $request->user();
+            if (!$user) {
+                return response()->json(['success' => false, 'message' => 'Unauthorized'], 401);
+            }
+
+            if ($user instanceof Vendor) {
+                return response()->json(['success' => false, 'message' => 'Forbidden'], 403);
+            }
+
+            $validator = Validator::make($request->all(), [
+                'file_ids' => 'sometimes|array',
+                'file_ids.*' => 'integer',
+            ]);
+
+            if ($validator->fails()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Invalid request parameters.',
+                    'errors' => $validator->errors(),
+                ], 422);
+            }
+
+            $query = Tour::with(['orders.property'])->visibleToUser($user);
             
             if (is_numeric($tourId)) {
                 $tour = $query->find($tourId);
@@ -121,27 +155,121 @@ class TourController extends Controller
                 return response()->json(['success' => false, 'message' => 'MLS Number missing for this property.'], 400);
             }
 
+            if (!$ftpSync->isValidMlsFormat($mlsNumber)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "Invalid FVREB MLS number format ({$mlsNumber}). Expected R or C followed by 7 digits.",
+                ], 422);
+            }
+
+            if (!$ftpSync->isMlsNumberAllowed($mlsNumber)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "MLS number {$mlsNumber} is not in the allowed MLS numbers list.",
+                ], 403);
+            }
+
+            $property = $tour->orders?->property;
+            if (!($user instanceof \App\Models\User) && $property) {
+                $conflictingProperty = Property::where('id', '!=', $property->id)
+                    ->where('agent_id', '!=', $property->agent_id)
+                    ->where(function ($q) use ($mlsNumber) {
+                        $q->whereRaw('UPPER(mls_number) = ?', [$mlsNumber])
+                          ->orWhereRaw('UPPER(mls_property) = ?', [$mlsNumber]);
+                    })
+                    ->first();
+
+                if ($conflictingProperty) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => "MLS number {$mlsNumber} is already associated with another agent's listing.",
+                    ], 409);
+                }
+            }
+
             $selectedFileIds = $request->input('file_ids', []);
-            $files = $tour->files();
+            $files = $tour->files()
+                ->with(['service.category'])
+                ->where('type', 'photo')
+                ->where(function ($q) {
+                    $q->whereNull('is_hidden')->orWhere('is_hidden', false);
+                });
             
             if (!empty($selectedFileIds)) {
                 $files->whereIn('id', $selectedFileIds);
             }
             
-            $filesToSync = $files->get();
+            $filesToSync = $files->get()
+                ->filter(fn ($f) => $ftpSync->isEligiblePhoto($f))
+                ->values();
+
+            if (!($user instanceof \App\Models\User)) {
+                $filesToSync = $filesToSync->filter(fn ($f) => $f->is_paid)->values();
+            }
+
+            if (!empty($selectedFileIds)) {
+                $orderMap = array_flip(array_map('intval', $selectedFileIds));
+                $filesToSync = $filesToSync
+                    ->sortBy(fn ($f) => $orderMap[$f->id] ?? PHP_INT_MAX)
+                    ->values();
+            }
+
+            if ($filesToSync->isEmpty()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'No eligible photos found for MLS sync.',
+                ], 422);
+            }
 
             // 1. Sync Photos
             $syncResults = $ftpSync->syncFiles($filesToSync, $mlsNumber);
 
             // 2. Sync Virtual Tour .txt
-            $vtSuccess = $ftpSync->syncVirtualTour($tour, $mlsNumber);
+            $vtResult = $ftpSync->syncVirtualTourDetailed($tour, $mlsNumber);
+            $vtSuccess = $vtResult['ok'];
+
+            $successCount = count($syncResults['success']);
+            $failedCount = count($syncResults['failed']);
+            if ($successCount === 0 && $failedCount > 0) {
+                $logStatus = 'failed';
+            } elseif ($failedCount > 0 || !$vtSuccess) {
+                $logStatus = 'partial';
+            } else {
+                $logStatus = 'completed';
+            }
+
+            try {
+                MlsSyncLog::create([
+                    'organization_id' => $tour->orders?->organization_id,
+                    'tour_id' => $tour->id,
+                    'order_id' => $tour->orders?->id,
+                    'property_id' => $property?->id,
+                    'mls_number' => $mlsNumber,
+                    'triggered_by_type' => get_class($user),
+                    'triggered_by_id' => $user->id,
+                    'ip_address' => $request->ip(),
+                    'status' => $logStatus,
+                    'requested_file_ids' => $filesToSync->pluck('id')->values()->all(),
+                    'uploaded_files' => $syncResults['uploaded'],
+                    'failed_files' => $syncResults['errors'],
+                    'virtual_tour_synced' => $vtSuccess && !$vtResult['skipped'],
+                    'virtual_tour_urls' => $vtResult['urls'],
+                    'error_message' => $vtResult['error'],
+                ]);
+            } catch (\Throwable $logEx) {
+                Log::warning('[FTP] Failed to write MlsSyncLog audit entry', [
+                    'tour_id' => $tour->id,
+                    'error' => $logEx->getMessage(),
+                ]);
+            }
 
             return response()->json([
-                'success' => true,
+                'success' => $successCount > 0 || ($failedCount === 0 && $vtSuccess),
                 'mls_number' => $mlsNumber,
                 'media_sync' => $syncResults,
-                'virtual_tour_sync' => $vtSuccess
-            ]);
+                'virtual_tour_sync' => $vtSuccess,
+                'virtual_tour_urls' => $vtResult['urls'],
+            ], $successCount === 0 && $failedCount > 0 ? 422 : 200);
         } catch (\Throwable $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }
@@ -603,14 +731,40 @@ class TourController extends Controller
     public function testFtpSync(Request $request, $fileId, \App\Services\MediaSync\FtpSyncService $ftpSync): JsonResponse
     {
         try {
-            $file = \App\Models\TourFile::find($fileId);
+            $user = auth()->user() ?: $request->user();
+            if (!$user || !($user instanceof \App\Models\User)) {
+                return response()->json(['success' => false, 'message' => 'Forbidden. Admin access required.'], 403);
+            }
+
+            $file = \App\Models\TourFile::with('tour.orders.property')->find($fileId);
             if (!$file) {
                 return response()->json(['success' => false, 'message' => 'TourFile not found'], 404);
             }
 
-            Log::info("[FTP-DIAGNOSTIC] Syncing file: {$file->file_path} to FTP...");
+            $rawMls = $request->query('mls_number');
+            $mlsNumber = $rawMls !== null && trim((string) $rawMls) !== ''
+                ? strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) $rawMls))
+                : ($file->tour ? $ftpSync->getMlsNumber($file->tour) : null);
 
-            $result = $ftpSync->syncFile($file);
+            if (!$mlsNumber) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'MLS number is required (pass ?mls_number=R2603430 or attach MLS number to property).',
+                ], 400);
+            }
+
+            if (!$ftpSync->isMlsNumberAllowed($mlsNumber)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "MLS number {$mlsNumber} is not in the allowed MLS numbers list.",
+                ], 403);
+            }
+
+            $index = max(1, (int) $request->query('index', 1));
+
+            Log::info("[FTP-DIAGNOSTIC] Syncing file: {$file->file_path} to SFTP as {$mlsNumber}-{$index}...");
+
+            $result = $ftpSync->syncFile($file, $mlsNumber, $index);
 
             if ($result) {
                 return response()->json([
@@ -618,7 +772,9 @@ class TourController extends Controller
                     'message' => 'File synced successfully to FTP!',
                     'data' => [
                         'file_id' => $file->id,
-                        'file_path' => $file->file_path
+                        'file_path' => $file->file_path,
+                        'mls_number' => $mlsNumber,
+                        'index' => $index,
                     ]
                 ]);
             }
