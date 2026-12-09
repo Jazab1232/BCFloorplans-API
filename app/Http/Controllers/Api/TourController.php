@@ -136,7 +136,7 @@ class TourController extends Controller
                 ], 422);
             }
 
-            $query = Tour::with(['orders.property'])->visibleToUser($user);
+            $query = Tour::with(['orders.property', 'orders.organization'])->visibleToUser($user);
             
             if (is_numeric($tourId)) {
                 $tour = $query->find($tourId);
@@ -222,7 +222,7 @@ class TourController extends Controller
             }
 
             // 1. Sync Photos
-            $syncResults = $ftpSync->syncFiles($filesToSync, $mlsNumber);
+            $syncResults = $ftpSync->syncFiles($filesToSync, $mlsNumber, $tour->orders?->organization?->uuid);
 
             // 2. Sync Virtual Tour .txt
             $vtResult = $ftpSync->syncVirtualTourDetailed($tour, $mlsNumber);

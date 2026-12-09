@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Intervention\Image\Interfaces\ImageInterface;
 use Intervention\Image\Laravel\Facades\Image;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Log;
@@ -289,6 +290,72 @@ class ImageResizeService
         }
 
         return $val;
+    }
+
+    /**
+     * Resize an image to target dimensions using the configured crop mode.
+     *
+     * Supported modes:
+     * - 'center_crop': Center-crop and scale down to exact target WxH (never upscales)
+     * - 'moderate_crop': Center-crop up to 25% aspect difference to exact WxH; cap crop at 20% for extreme ratios
+     * - 'fit': Preserve full aspect ratio with no cropping (scaleDown)
+     */
+    public function resizeToTarget(
+        ImageInterface $image,
+        ?int $targetWidth,
+        ?int $targetHeight,
+        string $cropMode = 'center_crop'
+    ): ImageInterface {
+        $normalizedMode = in_array($cropMode, ['center_crop', 'moderate_crop', 'fit'], true)
+            ? $cropMode
+            : 'center_crop';
+
+        $w = ($targetWidth && $targetWidth > 0) ? $targetWidth : null;
+        $h = ($targetHeight && $targetHeight > 0) ? $targetHeight : null;
+
+        if ($w === null && $h === null) {
+            return $image;
+        }
+
+        if ($normalizedMode === 'fit' || $w === null || $h === null) {
+            $image->scaleDown(width: $w, height: $h);
+            return $image;
+        }
+
+        if ($normalizedMode === 'center_crop') {
+            $image->coverDown($w, $h, 'center');
+            return $image;
+        }
+
+        // 'moderate_crop'
+        $origW = $image->width();
+        $origH = $image->height();
+        $srcRatio = $origW / max(1, $origH);
+        $dstRatio = $w / max(1, $h);
+
+        $cropFraction = ($srcRatio > $dstRatio)
+            ? (1.0 - ($dstRatio / $srcRatio))
+            : (1.0 - ($srcRatio / $dstRatio));
+
+        if ($cropFraction <= 0.25) {
+            $image->coverDown($w, $h, 'center');
+            return $image;
+        }
+
+        // Extreme aspect difference (e.g., portrait into landscape or ultra-wide pano):
+        // Cap centered crop to 20% of the excess dimension, then scaleDown to fit.
+        if ($srcRatio > $dstRatio) {
+            $newW = max(1, (int) round($origW * 0.80));
+            $offsetX = (int) floor(($origW - $newW) / 2);
+            $image->crop($newW, $origH, $offsetX, 0);
+        } else {
+            $newH = max(1, (int) round($origH * 0.80));
+            $offsetY = (int) floor(($origH - $newH) / 2);
+            $image->crop($origW, $newH, 0, $offsetY);
+        }
+
+        $image->scaleDown(width: $w, height: $h);
+        return $image;
     }
 
     /**

@@ -8,6 +8,7 @@ use App\Models\TourFile;
 use App\Models\Tour;
 use Illuminate\Support\Facades\Log;
 use App\Services\ImageResizeService;
+use App\Services\SettingsService;
 use Throwable;
 use Intervention\Image\Laravel\Facades\Image;
 
@@ -90,9 +91,9 @@ class FtpSyncService
     /**
      * Sync a single file to FTP/SFTP with Paragon naming convention.
      */
-    public function syncFile(TourFile $file, string $mlsNumber, int $index): bool
+    public function syncFile(TourFile $file, string $mlsNumber, int $index, ?string $orgUuid = null): bool
     {
-        return $this->syncFileDetailed($file, $mlsNumber, $index)['ok'];
+        return $this->syncFileDetailed($file, $mlsNumber, $index, $orgUuid)['ok'];
     }
 
     /**
@@ -100,7 +101,7 @@ class FtpSyncService
      *
      * @return array{ok: bool, remote_path: ?string, bytes: ?int, width: ?int, height: ?int, reason: ?string}
      */
-    public function syncFileDetailed(TourFile $file, string $mlsNumber, int $index): array
+    public function syncFileDetailed(TourFile $file, string $mlsNumber, int $index, ?string $orgUuid = null): array
     {
         $cleanMls = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $mlsNumber));
         Log::info('[FTP] Sync started', [
@@ -173,12 +174,41 @@ class FtpSyncService
                 return ['ok' => false, 'remote_path' => $remotePath, 'bytes' => null, 'width' => $origWidth, 'height' => $origHeight, 'reason' => $reason];
             }
 
-            if ($origWidth > $maxW || $origHeight > $maxH) {
+            // Resolve org's MLS photo settings with safe fallback, clamped to FVREB Paragon limits
+            $mlsConfig = ['width' => 2048, 'height' => 1536, 'crop_mode' => 'center_crop'];
+            try {
+                $effectiveOrgUuid = $orgUuid ?? $file->tour?->orders?->organization?->uuid;
+                $mediaSettings = app(SettingsService::class)->get($effectiveOrgUuid, 'media_settings');
+                if (isset($mediaSettings['photos']['mls']) && is_array($mediaSettings['photos']['mls'])) {
+                    $mlsConfig = array_merge($mlsConfig, $mediaSettings['photos']['mls']);
+                }
+            } catch (Throwable $e) {
+                Log::debug('[FTP] Falling back to default MLS photo settings', ['error' => $e->getMessage()]);
+            }
+
+            $targetW = max($minW, min($maxW, (int) ($mlsConfig['width'] ?: 2048)));
+            $targetH = max($minH, min($maxH, (int) ($mlsConfig['height'] ?: 1536)));
+            $cropMode = (string) ($mlsConfig['crop_mode'] ?? 'center_crop');
+
+            $this->imageResizeService->resizeToTarget($img, $targetW, $targetH, $cropMode);
+
+            // Post-resize FVREB compliance guard
+            if ($img->width() > $maxW || $img->height() > $maxH) {
                 $img->scaleDown(width: $maxW, height: $maxH);
             }
 
             $finalWidth = $img->width();
             $finalHeight = $img->height();
+
+            if ($finalWidth < $minW || $finalHeight < $minH) {
+                $reason = "Resized image {$finalWidth}x{$finalHeight} is below Paragon minimum {$minW}x{$minH}.";
+                Log::warning('[FTP] Resized image rejected below min resolution', [
+                    'tour_file_id' => $file->id,
+                    'width' => $finalWidth,
+                    'height' => $finalHeight,
+                ]);
+                return ['ok' => false, 'remote_path' => $remotePath, 'bytes' => null, 'width' => $finalWidth, 'height' => $finalHeight, 'reason' => $reason];
+            }
 
             $tempResized = tempnam(sys_get_temp_dir(), 'mls_upload_');
             $qualities = array_values(array_unique([$this->mlsQuality, 85, 80, 75, 70, 65]));
@@ -339,11 +369,12 @@ class FtpSyncService
     /**
      * Sync multiple files with Paragon naming.
      */
-    public function syncFiles(Collection $files, string $mlsNumber): array
+    public function syncFiles(Collection $files, string $mlsNumber, ?string $orgUuid = null): array
     {
         Log::info('[FTP] Batch sync started', [
             'mls_number' => $mlsNumber,
             'count' => $files->count(),
+            'org_uuid' => $orgUuid,
         ]);
 
         $results = [
@@ -355,7 +386,7 @@ class FtpSyncService
 
         $index = 1;
         foreach ($files as $file) {
-            $outcome = $this->syncFileDetailed($file, $mlsNumber, $index);
+            $outcome = $this->syncFileDetailed($file, $mlsNumber, $index, $orgUuid);
             if ($outcome['ok']) {
                 $results['success'][] = $file->id;
                 $results['uploaded'][] = [

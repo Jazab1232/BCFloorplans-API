@@ -407,4 +407,28 @@ class GlobalSettingsApiTest extends TestCase
             'status' => false,
         ]);
     }
+
+    /**
+     * Test saving media_settings without original photo dimensions and with per-size crop_mode
+     */
+    public function test_super_admin_can_save_media_settings_without_original_and_with_crop_modes()
+    {
+        $payload = [
+            'value' => [
+                'photos' => [
+                    'small' => ['width' => 640, 'height' => 480, 'crop_mode' => 'center_crop'],
+                    'large' => ['width' => 3000, 'height' => 3000, 'crop_mode' => 'fit'],
+                    'mls' => ['width' => 2048, 'height' => 1536, 'crop_mode' => 'moderate_crop'],
+                ],
+            ],
+        ];
+
+        $response = $this->actingAs($this->superAdmin, 'api')
+            ->postJson('/api/settings/media_settings', $payload);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('setting.value.photos.small.crop_mode', 'center_crop')
+            ->assertJsonPath('setting.value.photos.large.crop_mode', 'fit')
+            ->assertJsonPath('setting.value.photos.mls.crop_mode', 'moderate_crop');
+    }
 }

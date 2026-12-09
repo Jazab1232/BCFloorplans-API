@@ -60,40 +60,43 @@ class SettingsRequest extends FormRequest
     {
         return [
             'value' => 'required|array',
-            
+
             'value.photos' => 'required|array',
-            'value.photos.original' => 'required|array',
-            'value.photos.original.width' => 'required|integer|min:1',
-            'value.photos.original.height' => 'required|integer|min:1',
+            'value.photos.original' => 'nullable|array',
+            'value.photos.original.width' => 'nullable|integer|min:1',
+            'value.photos.original.height' => 'nullable|integer|min:1',
 
             'value.photos.small' => 'required|array',
             'value.photos.small.width' => 'required|integer|min:1',
             'value.photos.small.height' => 'required|integer|min:1',
+            'value.photos.small.crop_mode' => 'nullable|in:center_crop,moderate_crop,fit',
 
             'value.photos.large' => 'required|array',
             'value.photos.large.width' => 'required|integer|min:1',
             'value.photos.large.height' => 'required|integer|min:1',
+            'value.photos.large.crop_mode' => 'nullable|in:center_crop,moderate_crop,fit',
 
             'value.photos.mls' => 'required|array',
             'value.photos.mls.width' => 'required|integer|min:1',
             'value.photos.mls.height' => 'required|integer|min:1',
+            'value.photos.mls.crop_mode' => 'nullable|in:center_crop,moderate_crop,fit',
 
-            'value.videos' => 'required|array',
-            'value.videos.original' => 'required|array',
-            'value.videos.original.width' => 'required|integer|min:1',
-            'value.videos.original.height' => 'required|integer|min:1',
+            'value.videos' => 'nullable|array',
+            'value.videos.original' => 'nullable|array',
+            'value.videos.original.width' => 'nullable|integer|min:0',
+            'value.videos.original.height' => 'nullable|integer|min:0',
 
-            'value.videos.small' => 'required|array',
-            'value.videos.small.width' => 'required|integer|min:1',
-            'value.videos.small.height' => 'required|integer|min:1',
+            'value.videos.small' => 'nullable|array',
+            'value.videos.small.width' => 'nullable|integer|min:0',
+            'value.videos.small.height' => 'nullable|integer|min:0',
 
-            'value.videos.large' => 'required|array',
-            'value.videos.large.width' => 'required|integer|min:1',
-            'value.videos.large.height' => 'required|integer|min:1',
+            'value.videos.large' => 'nullable|array',
+            'value.videos.large.width' => 'nullable|integer|min:0',
+            'value.videos.large.height' => 'nullable|integer|min:0',
 
-            'value.videos.mls' => 'required|array',
-            'value.videos.mls.width' => 'required|integer|min:1',
-            'value.videos.mls.height' => 'required|integer|min:1',
+            'value.videos.mls' => 'nullable|array',
+            'value.videos.mls.width' => 'nullable|integer|min:0',
+            'value.videos.mls.height' => 'nullable|integer|min:0',
         ];
     }
 
