@@ -80,6 +80,7 @@ class OrderController extends Controller
                     'package',
                     'areas', 
                     'slots.vendor.addresses', 
+                    'slots.vendor.company',
                     'services.service',
                     'services', 
                     'services.option', 
@@ -99,6 +100,7 @@ class OrderController extends Controller
                     'package',
                     'areas', 
                     'slots.vendor.addresses', 
+                    'slots.vendor.company',
                     'services.service',
                     'services', 
                     'services.option', 
@@ -4437,20 +4439,44 @@ private function createOrderNotification($order, array $changes)
             // Protect square footage measurements for unpaid agents when materials are locked
             // Vendors who measure and work on the order, as well as Admins, should always see the areas
             if (!$isAdmin && !$isVendor && !$isPaidOrder && $order->lock_materials) {
-                $hasUnpaidFloorPlan = false;
+                $hasAnyPaidFloorPlan = false;
+                $hasAnyUnpaidFloorPlan = false;
+                $isAnyFloorPlanCompleted = false;
+
                 if ($order->relationLoaded('services')) {
                     foreach ($order->services as $os) {
                         $sName = $os->service ? strtolower($os->service->name) : '';
-                        if (str_contains($sName, 'floor plan') || str_contains($sName, 'floorplan')) {
-                            if ($os->payment_status !== 'PAID') {
-                                $hasUnpaidFloorPlan = true;
-                                break;
+                        $cName = ($os->service && $os->service->category) ? strtolower($os->service->category->name) : '';
+                        if (
+                            str_contains($sName, 'floor plan') ||
+                            str_contains($sName, 'floorplan') ||
+                            str_contains($cName, 'floor plan') ||
+                            str_contains($cName, 'floorplan')
+                        ) {
+                            if ($os->payment_status === 'PAID') {
+                                $hasAnyPaidFloorPlan = true;
+                            } else {
+                                $hasAnyUnpaidFloorPlan = true;
+                            }
+                            if ((bool) $os->is_completed) {
+                                $isAnyFloorPlanCompleted = true;
                             }
                         }
                     }
                 }
 
-                if ($hasUnpaidFloorPlan || !$order->relationLoaded('services')) {
+                if (!$hasAnyPaidFloorPlan && ($hasAnyUnpaidFloorPlan || !$order->relationLoaded('services'))) {
+                    $existingAreas = $order->relationLoaded('areas') ? $order->areas : $order->areas()->get();
+                    if ($existingAreas->isNotEmpty() && $isAnyFloorPlanCompleted) {
+                        $totalSqft = $existingAreas
+                            ->whereIn('type', ['Finished', 'Subtotal'])
+                            ->sum('footage');
+                        if ($totalSqft <= 0) {
+                            $totalSqft = $existingAreas->sum('footage');
+                        }
+                        $order->setAttribute('areas_restricted', true);
+                        $order->setAttribute('total_square_footage', (int) $totalSqft);
+                    }
                     $order->setRelation('areas', collect([]));
                 }
             }
