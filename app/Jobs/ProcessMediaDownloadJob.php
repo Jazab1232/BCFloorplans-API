@@ -251,7 +251,7 @@ class ProcessMediaDownloadJob implements ShouldQueue
         // Resize if requested and photo
         if ($size && $size !== 'original' && $file->type === 'photo') {
             $tempResized = tempnam(sys_get_temp_dir(), 'bcf_r_');
-            $this->resizeImageFile($tempSource, $tempResized, $size, $photoSizes, $origExt);
+            $this->resizeImageFile($resizer, $tempSource, $tempResized, $size, $photoSizes, $origExt);
             $zip->addFile($tempResized, $fileName);
             $this->tempFiles[] = $tempResized;
 
@@ -267,7 +267,7 @@ class ProcessMediaDownloadJob implements ShouldQueue
     /**
      * Resize image according to organization photo settings and preserve format (JPEG/PNG, never WebP for downloads).
      */
-    protected function resizeImageFile(string $sourcePath, string $targetPath, string $size, array $photoSizes = [], string $originalExt = 'jpg'): void
+    protected function resizeImageFile(ImageResizeService $resizer, string $sourcePath, string $targetPath, string $size, array $photoSizes = [], string $originalExt = 'jpg'): void
     {
         Log::debug("ProcessMediaDownloadJob: Resizing image file to size: {$size}");
         $image = Image::read($sourcePath);
@@ -290,11 +290,12 @@ class ProcessMediaDownloadJob implements ShouldQueue
 
         if (isset($photoSizes[$size]['height']) && (int) $photoSizes[$size]['height'] > 0) {
             $targetHeight = (int) $photoSizes[$size]['height'];
+        } elseif (isset($defaultDimensions[$size]['height'])) {
+            $targetHeight = $defaultDimensions[$size]['height'];
         }
 
-        if ($targetWidth || $targetHeight) {
-            $image->scaleDown(width: $targetWidth, height: $targetHeight);
-        }
+        $cropMode = $photoSizes[$size]['crop_mode'] ?? 'center_crop';
+        $resizer->resizeToTarget($image, $targetWidth, $targetHeight, $cropMode);
 
         // Export format: High-Quality JPEG (for MLS and standard photos) or PNG (for PNG graphics)
         if ($size === 'mls' || $originalExt !== 'png') {
