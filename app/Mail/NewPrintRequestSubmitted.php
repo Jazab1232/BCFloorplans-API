@@ -23,7 +23,7 @@ class NewPrintRequestSubmitted extends Mailable
     /**
      * Create a new message instance.
      */
-    public function __construct(PrintRequest $printRequest, FeatureSheet $featureSheet, Order $order = null, string $recipientName = 'Admin')
+    public function __construct(PrintRequest $printRequest, ?FeatureSheet $featureSheet = null, ?Order $order = null, string $recipientName = 'Admin')
     {
         $this->printRequest = $printRequest;
         $this->featureSheet = $featureSheet;
@@ -36,8 +36,8 @@ class NewPrintRequestSubmitted extends Mailable
      */
     public function envelope(): Envelope
     {
-        $address = $this->order->property_address ?? $this->printRequest->property?->address ?? 'Property';
-        $orderId = $this->order->id ?? $this->featureSheet->order_id ?? '';
+        $address = $this->order?->property_address ?? $this->printRequest->property?->address ?? 'Property';
+        $orderId = $this->order?->id ?? $this->featureSheet?->order_id ?? '';
 
         return new Envelope(
             subject: "🖨️ New Print Request: Order #{$orderId} - {$this->printRequest->copies} Copies ({$address})",

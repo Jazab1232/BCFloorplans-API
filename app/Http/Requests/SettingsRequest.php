@@ -222,6 +222,7 @@ protected function tourSettings(): array
     return [
         'value' => 'required|array',
         'value.music_enabled' => 'required|boolean',
+        'value.hero_type' => 'nullable|in:slideshow,single_photo,video',
         'value.default_song' => 'nullable|string',
         'value.default_audio_uuid' => 'nullable|string',
         'value.transition_effect' => 'required|array',

@@ -25,6 +25,7 @@ class OrderService extends Model
         'media_access',
         'vendor_id',
         'is_completed',
+        'completed_at',
         'status',
         'vendor_paid',
         'vendor_paid_at',
@@ -33,6 +34,7 @@ class OrderService extends Model
 
     protected $casts = [
         'is_completed' => 'boolean',
+        'completed_at' => 'datetime',
         'media_access' => 'boolean',
         'vendor_paid' => 'boolean',
         'vendor_paid_at' => 'datetime',

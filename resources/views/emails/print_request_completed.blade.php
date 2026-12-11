@@ -63,9 +63,12 @@
     </div>
     @endif
 
-    @if($featureSheet && $featureSheet->url)
+    @php
+        $pdfUrl = $featureSheet?->url ?? $printRequest->tourFile?->url;
+    @endphp
+    @if($pdfUrl)
     <div style="text-align: center; margin: 30px 0;">
-        <a href="{{ $featureSheet->url }}" target="_blank" style="display: inline-block; background-color: #16A34A; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; font-size: 14px;">
+        <a href="{{ $pdfUrl }}" target="_blank" style="display: inline-block; background-color: #16A34A; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; font-size: 14px;">
             📄 View Printed Feature Sheet PDF
         </a>
     </div>

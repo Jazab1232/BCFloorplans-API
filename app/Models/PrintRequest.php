@@ -17,6 +17,7 @@ class PrintRequest extends Model
         'uuid',
         'organization_id',
         'feature_sheet_id',
+        'tour_file_id',
         'agent_id',
         'property_id',
         'tour_id',
@@ -62,6 +63,14 @@ class PrintRequest extends Model
     public function featureSheet()
     {
         return $this->belongsTo(FeatureSheet::class, 'feature_sheet_id', 'uuid');
+    }
+
+    /**
+     * Relation to approved tour file (design & print PDF)
+     */
+    public function tourFile()
+    {
+        return $this->belongsTo(TourFile::class, 'tour_file_id', 'uuid');
     }
 
     /**

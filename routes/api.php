@@ -506,13 +506,17 @@ Route::group(["middleware" => ["auth.any:api,agent-api,subaccount-api", "resolve
     // Agent Default Tour Settings & Appearance
     Route::get('agent/tour-settings', [AgentController::class, 'getTourSettings']);
     Route::match(['post', 'put', 'patch'], 'agent/tour-settings', [AgentController::class, 'updateTourSettings']);
+    Route::delete('agent/tour-settings', [AgentController::class, 'resetTourSettings']);
     Route::get('agent/tour-appearance', [AgentController::class, 'getTourAppearance']);
     Route::match(['post', 'put', 'patch'], 'agent/tour-appearance', [AgentController::class, 'updateTourAppearance']);
+    Route::delete('agent/tour-appearance', [AgentController::class, 'resetTourAppearance']);
 
     Route::get('agents/{uuid}/tour-settings', [AgentController::class, 'getTourSettings']);
     Route::match(['post', 'put', 'patch'], 'agents/{uuid}/tour-settings', [AgentController::class, 'updateTourSettings']);
+    Route::delete('agents/{uuid}/tour-settings', [AgentController::class, 'resetTourSettings']);
     Route::get('agents/{uuid}/tour-appearance', [AgentController::class, 'getTourAppearance']);
     Route::match(['post', 'put', 'patch'], 'agents/{uuid}/tour-appearance', [AgentController::class, 'updateTourAppearance']);
+    Route::delete('agents/{uuid}/tour-appearance', [AgentController::class, 'resetTourAppearance']);
 
     // Tour management for agents
     // Route::post('tours', [TourController::class, 'store']);

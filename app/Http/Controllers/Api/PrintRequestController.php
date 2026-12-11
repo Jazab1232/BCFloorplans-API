@@ -76,10 +76,10 @@ class PrintRequestController extends Controller
     /**
      * Notify admin that a new print request has been submitted.
      */
-    public static function notifyAdminNewPrintRequest(PrintRequest $printRequest, FeatureSheet $featureSheet): void
+    public static function notifyAdminNewPrintRequest(PrintRequest $printRequest, ?FeatureSheet $featureSheet = null): void
     {
         try {
-            $order = $featureSheet->order;
+            $order = $featureSheet?->order ?? $printRequest->tour?->orders;
             $agent = $order?->agent ?? \App\Models\Agent::where('uuid', $printRequest->agent_id)->first();
             $property = $order?->property ?? \App\Models\Property::where('uuid', $printRequest->property_id)->first();
             $orgId = $order?->organization_id ?? $agent?->organization_id ?? $printRequest->organization_id;
@@ -120,9 +120,10 @@ class PrintRequestController extends Controller
                         'diff_data' => [],
                         'meta_data' => [
                             'print_request_uuid' => $printRequest->uuid,
-                            'feature_sheet_uuid' => $featureSheet->uuid,
-                            'order_id' => $order?->id ?? $featureSheet->order_id,
-                            'order_uuid' => $order?->uuid ?? (string) $featureSheet->order_id,
+                            'feature_sheet_uuid' => $featureSheet?->uuid,
+                            'tour_file_uuid' => $printRequest->tour_file_id,
+                            'order_id' => $order?->id ?? $featureSheet?->order_id,
+                            'order_uuid' => $order?->uuid ?? (string) ($featureSheet?->order_id ?? ''),
                             'property_address' => $address,
                             'copies' => $printRequest->copies,
                             'agent_name' => $agentName,
@@ -169,11 +170,12 @@ class PrintRequestController extends Controller
                         'created_by_name' => 'System',
                         'organization_id' => $orgId,
                         'diff_data' => [],
-                        'meta_data' => [
+                            'meta_data' => [
                             'print_request_uuid' => $printRequest->uuid,
-                            'feature_sheet_uuid' => $featureSheet->uuid,
-                            'order_id' => $order?->id ?? $featureSheet->order_id,
-                            'order_uuid' => $order?->uuid ?? (string) $featureSheet->order_id,
+                            'feature_sheet_uuid' => $featureSheet?->uuid,
+                            'tour_file_uuid' => $printRequest->tour_file_id,
+                            'order_id' => $order?->id ?? $featureSheet?->order_id,
+                            'order_uuid' => $order?->uuid ?? (string) ($featureSheet?->order_id ?? ''),
                             'property_address' => $address,
                             'copies' => $printRequest->copies,
                         ],
@@ -309,16 +311,26 @@ class PrintRequestController extends Controller
     {
         $fsUuid = $item->feature_sheet_id;
         $fsNumericId = $item->featureSheet?->id;
-        $order = $item->featureSheet?->order;
+        $order = $item->featureSheet?->order ?? $item->tour?->orders;
 
-        $orderService = \App\Models\OrderService::where(function ($q) use ($fsUuid, $fsNumericId) {
-            if ($fsUuid) {
-                $q->where('feature_sheet_uuid', $fsUuid);
-            }
-            if ($fsNumericId) {
-                $q->orWhere('feature_sheet_id', $fsNumericId);
-            }
-        })->first();
+        $orderService = null;
+        if ($fsUuid || $fsNumericId) {
+            $orderService = \App\Models\OrderService::where(function ($q) use ($fsUuid, $fsNumericId) {
+                if ($fsUuid) {
+                    $q->where('feature_sheet_uuid', $fsUuid);
+                }
+                if ($fsNumericId) {
+                    $q->orWhere('feature_sheet_id', $fsNumericId);
+                }
+            })->first();
+        }
+
+        if (!$orderService && $item->tourFile && $item->tourFile->service_id && $order) {
+            $orderService = \App\Models\OrderService::where('order_id', $order->id)
+                ->where('service_id', $item->tourFile->service_id)
+                ->latest()
+                ->first();
+        }
 
         if (!$orderService && $order) {
             $orderService = \App\Models\OrderService::where('order_id', $order->id)
@@ -375,7 +387,7 @@ class PrintRequestController extends Controller
     public function index(Request $request)
     {
         $user = auth()->user();
-        $query = PrintRequest::with(['featureSheet.order', 'agent', 'property', 'tour']);
+        $query = PrintRequest::with(['featureSheet.order', 'tourFile', 'agent', 'property', 'tour.orders']);
 
         // Check if user is an agent or subaccount
         if ($user instanceof \App\Models\Agent) {
@@ -393,9 +405,9 @@ class PrintRequestController extends Controller
         $requests = $query->orderBy('created_at', 'desc')->get();
 
         // Attach actual invoice and payment status to each request
-        $requests->transform(function ($item) {
+        $requests->transform(function ($item) use ($user) {
             [$invoice, $orderService] = $this->resolveInvoiceForRequest($item);
-            $order = $item->featureSheet?->order;
+            $order = $item->featureSheet?->order ?? $item->tour?->orders;
 
             $paymentStatus = 'UNPAID';
             if ($invoice) {
@@ -419,6 +431,20 @@ class PrintRequestController extends Controller
             $item->invoice = $invoice;
             $item->invoice_uuid = $invoice?->uuid;
             $item->invoice_number = $invoice?->invoice_number;
+
+            if ($item->tourFile) {
+                $isAgentUser = ($user instanceof \App\Models\Agent || $user instanceof \App\Models\SubAccount);
+                $canAccessPdf = !$isAgentUser || (bool) $item->tourFile->is_paid;
+                $item->tour_file = [
+                    'uuid' => $item->tourFile->uuid,
+                    'name' => $item->tourFile->name,
+                    'service_id' => $item->tourFile->service_id,
+                    'is_agent_approved' => (bool) $item->tourFile->is_agent_approved,
+                    'is_paid' => (bool) $item->tourFile->is_paid,
+                    'url' => $canAccessPdf ? $item->tourFile->url : null,
+                ];
+            }
+
             return $item;
         });
 
@@ -434,14 +460,14 @@ class PrintRequestController extends Controller
     public function getInvoice($uuid)
     {
         $user = auth()->user();
-        $printRequest = PrintRequest::with(['featureSheet.order', 'agent', 'property'])->where('uuid', $uuid)->firstOrFail();
+        $printRequest = PrintRequest::with(['featureSheet.order', 'tourFile', 'agent', 'property', 'tour.orders'])->where('uuid', $uuid)->firstOrFail();
 
         if ($user instanceof \App\Models\Agent && $printRequest->agent_id !== $user->uuid) {
             return response()->json(['message' => 'Unauthorized'], 403);
         }
 
         [$invoice, $orderService] = $this->resolveInvoiceForRequest($printRequest);
-        $order = $printRequest->featureSheet?->order;
+        $order = $printRequest->featureSheet?->order ?? $printRequest->tour?->orders;
 
         $paymentStatus = 'UNPAID';
         if ($invoice && (in_array(strtolower($invoice->status), ['paid', 'refunded']) || ($invoice->total > 0 && $invoice->paid_amount >= $invoice->total))) {
@@ -476,7 +502,7 @@ class PrintRequestController extends Controller
                 return response()->json(['unread_count' => 0]);
             }
 
-            $agentRequests = PrintRequest::with(['featureSheet.order'])->where('agent_id', $agentUuid)->get();
+            $agentRequests = PrintRequest::with(['featureSheet.order', 'tour.orders'])->where('agent_id', $agentUuid)->get();
             $agentBadgeCount = 0;
 
             foreach ($agentRequests as $req) {
@@ -488,7 +514,7 @@ class PrintRequestController extends Controller
                 } elseif ($orderService && strtoupper($orderService->payment_status) === 'PAID') {
                     $isPaid = true;
                 } else {
-                    $order = $req->featureSheet?->order;
+                    $order = $req->featureSheet?->order ?? $req->tour?->orders;
                     $isPaid = $order && ($order->payment_status === 'PAID' || $order->status === 'paid');
                 }
 
@@ -628,8 +654,8 @@ class PrintRequestController extends Controller
                 return;
             }
 
-            $featureSheet = $printRequest->featureSheet ?? FeatureSheet::where('uuid', $printRequest->feature_sheet_id)->first();
-            $order = $featureSheet?->order;
+            $featureSheet = $printRequest->featureSheet ?? ($printRequest->feature_sheet_id ? FeatureSheet::where('uuid', $printRequest->feature_sheet_id)->first() : null);
+            $order = $featureSheet?->order ?? $printRequest->tour?->orders;
             $property = $order?->property ?? $printRequest->property ?? \App\Models\Property::where('uuid', $printRequest->property_id)->first();
             $address = $order?->property_address ?? $property?->address ?? 'Property';
             $agentName = trim("{$agent->first_name} {$agent->last_name}") ?: ($agent->company_name ?: 'Agent');

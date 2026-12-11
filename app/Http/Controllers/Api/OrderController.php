@@ -156,7 +156,7 @@ class OrderController extends Controller
     public function show($uuid): JsonResponse
     {
         try {
-            $order = Order::with(['agent', 'property', 'package', 'areas', 'services.service', 'services.option', 'slots.vendor.workHours', 'slots.vendor.company', 'slots.vendor.addresses', 'totals', 'logs', 'organization.domains'])->where('uuid', $uuid)->first();
+            $order = Order::with(['agent', 'property', 'package', 'areas', 'services.service', 'services.option', 'services.featureSheet.printRequests', 'slots.vendor.workHours', 'slots.vendor.company', 'slots.vendor.addresses', 'totals', 'logs', 'organization.domains'])->where('uuid', $uuid)->first();
 
             if (!$order) {
                 return response()->json([
@@ -3287,7 +3287,11 @@ private function createOrderNotification($order, array $changes)
         }
 
         $wasCompleted = (bool) $orderService->is_completed;
-        $orderService->update(['is_completed' => $request->is_completed]);
+        $isNowCompleted = (bool) $request->is_completed;
+        $orderService->update([
+            'is_completed' => $isNowCompleted,
+            'completed_at' => $isNowCompleted ? ($orderService->completed_at ?? now()) : null,
+        ]);
 
         // If newly marked as completed, trigger in-app notification and email to agent
         if (!$wasCompleted && (bool) $request->is_completed) {
@@ -3568,7 +3572,10 @@ private function createOrderNotification($order, array $changes)
 
         // Mark corresponding OrderService(s) as completed
         if ($targetOrderService) {
-            $targetOrderService->update(['is_completed' => true]);
+            $targetOrderService->update([
+                'is_completed' => true,
+                'completed_at' => $targetOrderService->completed_at ?? now(),
+            ]);
         } else {
             // If sending all media, mark all order services that have approved media as completed
             $servicesWithMedia = TourFile::where('tour_id', $tour->id)
@@ -3580,7 +3587,13 @@ private function createOrderNotification($order, array $changes)
             if ($servicesWithMedia->isNotEmpty()) {
                 OrderService::where('order_id', $order->id)
                     ->whereIn('service_id', $servicesWithMedia)
-                    ->update(['is_completed' => true]);
+                    ->where(function ($q) {
+                        $q->where('is_completed', false)->orWhereNull('completed_at');
+                    })
+                    ->update([
+                        'is_completed' => true,
+                        'completed_at' => now(),
+                    ]);
             }
         }
 
@@ -3823,6 +3836,70 @@ private function createOrderNotification($order, array $changes)
             $isAdminOrVendor = $authUser instanceof \App\Models\User || $authUser instanceof \App\Models\Vendor;
 
             $isPaidOrder = $order->payment_status === 'PAID' || (bool) $order->release_media_before_payment;
+            if (!$isPaidOrder) {
+                $mainInvoices = Invoice::where('order_id', $order->id)
+                    ->whereNotIn('status', ['void', 'cancelled', 'canceled'])
+                    ->with('items')
+                    ->get()
+                    ->filter(function (Invoice $invoice) {
+                        $notes = strtolower((string) $invoice->notes);
+                        $invoiceType = strtolower((string) $invoice->invoice_type);
+
+                        if (
+                            $invoiceType === 'renewal' ||
+                            str_contains($notes, 'hosting renewal') ||
+                            str_contains($notes, 'matterport renewal') ||
+                            str_contains($notes, 'tour hosting renewal')
+                        ) {
+                            return false;
+                        }
+
+                        if (
+                            $invoice->is_main ||
+                            in_array($invoiceType, ['main', 'consolidated'], true) ||
+                            str_contains($notes, 'consolidated') ||
+                            str_contains($notes, 'main invoice') ||
+                            str_contains($notes, 'add-on service invoice') ||
+                            str_contains($notes, 'order invoice')
+                        ) {
+                            return true;
+                        }
+
+                        if (str_contains($notes, 'service invoice')) {
+                            return false;
+                        }
+
+                        $items = $invoice->items;
+                        $distinctServiceIds = $items
+                            ->where('is_extra', false)
+                            ->pluck('order_service_id')
+                            ->filter()
+                            ->unique();
+
+                        return $distinctServiceIds->count() > 1 ||
+                            ($items->count() > 1 && !str_contains($notes, 'invoice ('));
+                    });
+
+                $isPaidOrder = $mainInvoices->isNotEmpty() &&
+                    $mainInvoices->every(function (Invoice $invoice) {
+                        $status = strtolower((string) $invoice->status);
+                        if (in_array($status, ['void', 'cancelled', 'canceled', 'refunded'], true)) {
+                            return false;
+                        }
+
+                        $total = (float) $invoice->total;
+                        $netPaid = (float) $invoice->paid_amount - (float) $invoice->refunded_amount;
+
+                        if ((float) $invoice->refunded_amount > 0) {
+                            return $total > 0 && $netPaid >= $total - 0.01;
+                        }
+
+                        return in_array($status, ['paid', 'succeeded'], true) ||
+                            ($total > 0 && $netPaid >= $total - 0.01);
+                    });
+            }
+            $order->setAttribute('public_media_access_allowed', $isPaidOrder);
+
             foreach ($order->tours as $tour) {
                 if ($tour->links) {
                     $tour->links->transform(function ($link) use ($isAdminOrVendor, $isPaidOrder, $order) {

@@ -31,8 +31,33 @@ class VendorBillingController extends Controller
      */
     public static function calculateVendorPayAmount($orderService, $vendorId = null): float
     {
+        return static::resolveVendorPayDetails($orderService, $vendorId)['amount'];
+    }
+
+    /**
+     * Resolve vendor pay amount and rate/sqft metadata using the 6-level cascade
+     * and AreaPricingService payable square footage rules.
+     */
+    public static function resolveVendorPayDetails($orderService, $vendorId = null): array
+    {
+        $empty = [
+            'amount' => 0.00,
+            'pay_type' => 'flat',
+            'sq_ft_rate' => null,
+            'min_price' => null,
+            'min_price_applied' => false,
+            'property_sq_ft' => 0.0,
+            'payable_sq_ft' => 0.0,
+            'other_areas_sq_ft' => 0.0,
+            'free_allowance_limit' => 0.0,
+            'excess_other_sq_ft' => 0.0,
+            'allowance_enabled' => false,
+            'unit_rate' => null,
+            'hourly_rate' => null,
+        ];
+
         if (!$orderService) {
-            return 0.00;
+            return $empty;
         }
 
         // Try resolving vendor ID if not directly passed
@@ -59,7 +84,8 @@ class VendorBillingController extends Controller
         }
 
         if (!$service) {
-            return (float) ($orderService->amount ?? 0.00);
+            $empty['amount'] = (float) ($orderService->amount ?? 0.00);
+            return $empty;
         }
 
         $serviceId = $service->id;
@@ -178,89 +204,214 @@ class VendorBillingController extends Controller
             $service->vendor_hourly_rate
         );
 
+        // Normalize per_sq_ft when DB default 'flat' shadowed an explicit sq_ft_rate
+        // or when a per-sqft ProductOption has a small per-sqft rate stored in vendor_price (e.g. $0.10)
+        $isOptionPerSqFt = $option
+            && !empty($option->sq_ft_rate)
+            && (float) $option->sq_ft_rate > 0
+            && empty($option->sq_ft_range);
+
+        if ($payType === 'flat') {
+            if ($sqFtRate !== null && (float) $sqFtRate > 0) {
+                $payType = 'per_sq_ft';
+            } elseif ($isOptionPerSqFt && $vendorPrice > 0 && $vendorPrice <= 5.0) {
+                $payType = 'per_sq_ft';
+                $sqFtRate = $vendorPrice;
+            }
+        }
+
+        // Compute property & payable square footage using AreaPricingService (matching agent invoice logic)
+        $propertySqFt = 0.0;
+        $payableSqFt = 0.0;
+        $otherAreasSqFt = 0.0;
+        $freeAllowanceLimit = 0.0;
+        $excessOtherSqFt = 0.0;
+        $allowanceEnabled = false;
+
+        $order = $orderService->order;
+        if ($order) {
+            if (!$order->relationLoaded('areas')) {
+                $order->loadMissing('areas');
+            }
+            if (!$order->relationLoaded('property')) {
+                $order->loadMissing('property');
+            }
+
+            if ($order->areas && $order->areas->isNotEmpty()) {
+                $metrics = \App\Models\Invoice::getOrderAreaMetrics($order);
+                $finishedSub = (float) ($metrics['finished_sub_footage'] ?? 0);
+                $zeroOther = (float) ($metrics['zero_charge_other_footage'] ?? 0);
+                $customOther = (float) ($metrics['custom_other_footage'] ?? 0);
+                $allowanceEnabled = (bool) ($metrics['allowance_enabled'] ?? false);
+                $freeAllowanceLimit = (float) ($metrics['free_allowance_limit'] ?? 0);
+                $excessOtherSqFt = (float) ($metrics['excess_other_footage'] ?? 0);
+
+                $otherAreasSqFt = $zeroOther + $customOther;
+                $propertySqFt = $finishedSub + $otherAreasSqFt;
+
+                // Other areas are not payable until the set free allowance limit
+                $payableSqFt = $allowanceEnabled
+                    ? ($finishedSub + $excessOtherSqFt)
+                    : (float) ($metrics['total_billable_sqft'] ?? $finishedSub);
+            } else {
+                $rawSqFt = $order->property->sq_ft ?? $order->property->square_footage ?? null;
+                if ($rawSqFt !== null && $rawSqFt !== '') {
+                    $parsedSqFt = (float) preg_replace('/[^0-9.]/', '', (string) $rawSqFt);
+                    if ($parsedSqFt > 0) {
+                        $propertySqFt = $parsedSqFt;
+                    }
+                }
+                $payableSqFt = $propertySqFt;
+            }
+        }
+
+        $amount = 0.00;
+        $minPriceApplied = false;
+
         switch ($payType) {
             case 'per_sq_ft':
-                $sqFt = 0;
-                if (isset($orderService->order->property->sq_ft) && (float)$orderService->order->property->sq_ft > 0) {
-                    $sqFt = (float) $orderService->order->property->sq_ft;
-                } elseif (isset($orderService->order->property->square_footage) && (float)$orderService->order->property->square_footage > 0) {
-                    $sqFt = (float) $orderService->order->property->square_footage;
-                } elseif ($orderService->order && $orderService->order->areas()->exists()) {
-                    $sqFt = (float) $orderService->order->areas()->sum('sq_ft');
-                }
-
                 $rate = (float) ($sqFtRate ?? 0);
                 $min = (float) ($minPrice ?? 0);
-                $calculated = round($sqFt * $rate, 2);
-                return max($min, $calculated);
+                $calculated = round($payableSqFt * $rate, 2);
+                if ($min > 0 && $calculated < $min) {
+                    $amount = $min;
+                    $minPriceApplied = true;
+                } else {
+                    $amount = $calculated;
+                }
+                break;
 
             case 'per_unit':
             case 'quantity':
                 $qty = (float) ($orderService->quantity ?? 1);
                 $rate = (float) ($unitRate ?? $vendorPrice);
-                return round($qty * $rate, 2);
+                $amount = round($qty * $rate, 2);
+                break;
 
             case 'hourly':
             case 'time':
                 $durationHours = 1.0;
                 if (isset($vOption->adjustment_time) && is_numeric($vOption->adjustment_time)) {
                     $durationHours = (float) $vOption->adjustment_time;
-                } elseif (isset($option->service_duration) && (float)$option->service_duration > 0) {
-                    $durationHours = round((float)$option->service_duration / 60, 2);
+                } elseif (isset($option->service_duration) && (float) $option->service_duration > 0) {
+                    $durationHours = round((float) $option->service_duration / 60, 2);
                 }
                 $rate = (float) ($hourlyRate ?? $vendorPrice);
-                return round($durationHours * $rate, 2);
+                $amount = round($durationHours * $rate, 2);
+                break;
 
             case 'flat':
             default:
-                return $vendorPrice > 0 ? $vendorPrice : (float) $orderService->amount;
+                $amount = $vendorPriceRaw !== null ? $vendorPrice : (float) ($orderService->amount ?? 0);
+                break;
         }
+
+        return [
+            'amount' => round((float) $amount, 2),
+            'pay_type' => $payType,
+            'sq_ft_rate' => $sqFtRate !== null ? (float) $sqFtRate : null,
+            'min_price' => $minPrice !== null ? (float) $minPrice : null,
+            'min_price_applied' => $minPriceApplied,
+            'property_sq_ft' => $propertySqFt,
+            'payable_sq_ft' => $payableSqFt,
+            'other_areas_sq_ft' => $otherAreasSqFt,
+            'free_allowance_limit' => $freeAllowanceLimit,
+            'excess_other_sq_ft' => $excessOtherSqFt,
+            'allowance_enabled' => $allowanceEnabled,
+            'unit_rate' => $unitRate !== null ? (float) $unitRate : null,
+            'hourly_rate' => $hourlyRate !== null ? (float) $hourlyRate : null,
+        ];
     }
 
-    public function indexUninvoiced(Request $request)
+    /**
+     * Build the base query for completed, uninvoiced, unpaid OrderServices.
+     *
+     * Note on cycle carryover:
+     * Uninvoiced completed services from prior cycles automatically carry over
+     * into the current cycle, so we only apply the upper bound (`end_date`)
+     * based on completion date (falling back to slot date / updated_at).
+     */
+    private function buildBillableServicesQuery(?string $endDate = null, ?string $vendorUuid = null, ?string $organizationId = null)
     {
-        $startDate = $request->query('start_date');
-        $endDate = $request->query('end_date');
-        $organizationId = $request->query('organization_id');
+        $cutoffEnd = $endDate
+            ? Carbon::parse($endDate)->endOfDay()
+            : Carbon::now()->endOfDay();
 
-        $now = Carbon::now();
-        $currentDate = $now->format('Y-m-d');
-        $currentTime = $now->format('H:i');
-
-        $serviceQueryModifier = function($query) use ($currentDate, $currentTime, $startDate, $endDate) {
-            $query->join('order_slots', function($join) {
+        $query = OrderService::select('order_services.*')
+            ->leftJoin('order_slots', function ($join) {
                 $join->on('order_slots.order_id', '=', 'order_services.order_id')
                      ->on('order_slots.service_id', '=', 'order_services.service_id');
             })
             ->whereNull('order_services.vendor_invoice_id')
-            ->where(function($q) use ($currentDate, $currentTime) {
-                $q->where('order_slots.date', '<', $currentDate)
-                  ->orWhere(function($sub) use ($currentDate, $currentTime) {
-                      $sub->where('order_slots.date', '=', $currentDate)
-                          ->where('order_slots.start_time', '<=', $currentTime);
-                  });
+            ->where('order_services.vendor_paid', false)
+            ->whereNotNull('order_services.vendor_id')
+            ->where('order_services.is_completed', true)
+            ->where(function ($q) {
+                $q->whereNull('order_services.status')
+                  ->orWhere('order_services.status', '!=', 'cancelled');
+            })
+            ->where(function ($q) use ($cutoffEnd) {
+                $cutoffDateStr = $cutoffEnd->format('Y-m-d');
+                $q->where(function ($sub) use ($cutoffEnd) {
+                    $sub->whereNotNull('order_services.completed_at')
+                        ->where('order_services.completed_at', '<=', $cutoffEnd);
+                })->orWhere(function ($sub) use ($cutoffDateStr, $cutoffEnd) {
+                    $sub->whereNull('order_services.completed_at')
+                        ->where(function ($inner) use ($cutoffDateStr, $cutoffEnd) {
+                            $inner->where('order_slots.date', '<=', $cutoffDateStr)
+                                  ->orWhere(function ($noSlot) use ($cutoffEnd) {
+                                      $noSlot->whereNull('order_slots.date')
+                                             ->where('order_services.updated_at', '<=', $cutoffEnd);
+                                  });
+                        });
+                });
             });
 
-            if ($startDate) {
-                $formattedStartDate = Carbon::parse($startDate)->format('Y-m-d');
-                $query->where('order_slots.date', '>=', $formattedStartDate);
-            }
+        if ($vendorUuid) {
+            $query->where('order_services.vendor_id', $vendorUuid);
+        }
 
-            if ($endDate) {
-                $formattedEndDate = Carbon::parse($endDate)->format('Y-m-d');
-                $query->where('order_slots.date', '<=', $formattedEndDate);
-            }
-        };
+        if ($organizationId && $organizationId !== 'all') {
+            $query->where('order_services.organization_id', $organizationId);
+        }
 
-        $vendorsQuery = Vendor::with('organization')
-            ->whereHas('orderServices', $serviceQueryModifier)
-            ->withCount(['orderServices as uninvoiced_services_count' => $serviceQueryModifier]);
+        return $query->distinct('order_services.id');
+    }
 
+    public function indexUninvoiced(Request $request)
+    {
+        $endDate = $request->query('end_date');
+        $organizationId = $request->query('organization_id');
+
+        $billableServices = $this->buildBillableServicesQuery($endDate, null, $organizationId)
+            ->with(['service', 'option', 'order.property', 'order.areas'])
+            ->get();
+
+        // Filter out $0 cost services so vendors with only $0 services are not listed
+        $nonZeroByVendor = $billableServices
+            ->filter(function ($os) {
+                return static::calculateVendorPayAmount($os, $os->vendor_id) > 0;
+            })
+            ->groupBy('vendor_id');
+
+        $vendorUuids = $nonZeroByVendor->keys()->filter()->values()->all();
+
+        if (empty($vendorUuids)) {
+            return response()->json([
+                'success' => true,
+                'data' => []
+            ]);
+        }
+
+        $vendorsQuery = Vendor::with('organization')->whereIn('uuid', $vendorUuids);
         if ($organizationId && $organizationId !== 'all') {
             $vendorsQuery->where('organization_id', $organizationId);
         }
 
-        $vendors = $vendorsQuery->get();
+        $vendors = $vendorsQuery->get()->map(function ($vendor) use ($nonZeroByVendor) {
+            $vendor->uninvoiced_services_count = $nonZeroByVendor->get($vendor->uuid)?->count() ?? 0;
+            return $vendor;
+        });
 
         return response()->json([
             'success' => true,
@@ -317,115 +468,66 @@ class VendorBillingController extends Controller
     }
 
     /**
-     * Get pending items for a vendor within a date range with accurate vendor pay rate calculation.
+     * Get pending items for a vendor (completed, uninvoiced, unpaid, non-zero cost)
+     * with carryover of past completed items into the selected cycle.
      */
     public function getPendingItems(Request $request, $vendorUuid)
     {
         $vendor = Vendor::where('uuid', $vendorUuid)->firstOrFail();
-        $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
+        $includeAll = $request->boolean('include_all');
 
-        $now = Carbon::now();
-        $currentDate = $now->format('Y-m-d');
-        $currentTime = $now->format('H:i');
-
-        $query = OrderService::select('order_services.*')
-            ->join('order_slots', function($join) {
-                $join->on('order_slots.order_id', '=', 'order_services.order_id')
-                     ->on('order_slots.service_id', '=', 'order_services.service_id');
-            })
-            ->where('order_services.vendor_id', $vendor->uuid)
-            ->whereNull('order_services.vendor_invoice_id')
-            ->with(['service', 'option', 'order.property']);
-
-        // Visited filter: scheduled slot date/time must be in the past
-        $query->where(function($q) use ($currentDate, $currentTime) {
-            $q->where('order_slots.date', '<', $currentDate)
-              ->orWhere(function($sub) use ($currentDate, $currentTime) {
-                  $sub->where('order_slots.date', '=', $currentDate)
-                      ->where('order_slots.start_time', '<=', $currentTime);
-              });
-        });
-
-        // Pay Period filters
-        if ($startDate) {
-            $formattedStartDate = Carbon::parse($startDate)->format('Y-m-d');
-            $query->where('order_slots.date', '>=', $formattedStartDate);
+        if ($includeAll) {
+            $services = OrderService::select('order_services.*')
+                ->where('order_services.vendor_id', $vendor->uuid)
+                ->where('order_services.vendor_paid', false)
+                ->where(function ($q) {
+                    $q->whereNull('order_services.status')
+                      ->orWhere('order_services.status', '!=', 'cancelled');
+                })
+                ->with(['service', 'option', 'order.property', 'order.areas'])
+                ->get();
+        } else {
+            $services = $this->buildBillableServicesQuery($endDate, $vendor->uuid)
+                ->with(['service', 'option', 'order.property', 'order.areas'])
+                ->get();
         }
 
-        if ($endDate) {
-            $formattedEndDate = Carbon::parse($endDate)->format('Y-m-d');
-            $query->where('order_slots.date', '<=', $formattedEndDate);
-        }
+        // Calculate travel and accurate vendor pay for these services, excluding $0 cost items unless include_all
+        $items = $services->map(function ($service) use ($vendor, $includeAll) {
+            $payDetails = static::resolveVendorPayDetails($service, $vendor->id);
 
-        $services = $query->get();
+            // Exclude $0 cost services from invoice creation
+            if (!$includeAll && $payDetails['amount'] <= 0) {
+                return null;
+            }
 
-        // Calculate travel and accurate vendor pay for these services
-        $items = $services->map(function($service) use ($vendor) {
-            // Find the slot for this service in the order
             $slot = OrderSlot::where('order_id', $service->order_id)
                 ->where('service_id', $service->service_id)
                 ->first();
 
             $travelCost = 0;
             if ($slot && $slot->distance && $slot->km_price) {
-                $travelCost = round((float)$slot->distance * (float)$slot->km_price, 2);
-            }
-
-            $vendorPayAmount = static::calculateVendorPayAmount($service, $vendor->id);
-
-            // Resolve rate metadata for UI display using cascading hierarchy
-            $option = $service->option;
-            $vService = \App\Models\VendorService::where('vendor_id', $vendor->id)
-                ->where('service_id', $service->service_id)
-                ->first();
-            $vOption = ($vService && $option)
-                ? \App\Models\VendorServiceOption::where('vendor_service_id', $vService->id)->where('option_id', $option->id)->first()
-                : null;
-
-            $orgId = $service->organization_id ?? $vendor->organization_id ?? $service->service?->organization_id;
-            $orgOverride = $orgId ? \App\Models\OrganizationService::where('organization_id', $orgId)->where('service_id', $service->service_id)->first() : null;
-            $orgOptOverride = null;
-            if ($orgOverride && !empty($orgOverride->options_override) && is_array($orgOverride->options_override) && $option) {
-                foreach ($orgOverride->options_override as $optOvr) {
-                    if ((isset($optOvr['id']) && $optOvr['id'] == $option->id) || (isset($optOvr['uuid']) && $optOvr['uuid'] == $option->uuid)) {
-                        $orgOptOverride = $optOvr;
-                        break;
-                    }
-                }
-            }
-
-            $resolveAttr = function (...$candidates) {
-                foreach ($candidates as $cand) {
-                    if ($cand !== null && $cand !== '' && $cand !== false) {
-                        return $cand;
-                    }
-                }
-                return null;
-            };
-
-            $payType = $resolveAttr($vOption?->pay_type, $vService?->pay_type, $orgOptOverride['vendor_pay_type'] ?? null, $orgOverride?->vendor_pay_type ?? null, $option?->vendor_pay_type, $service->service->vendor_pay_type ?? null, 'flat');
-            $sqFtRate = $resolveAttr($vOption?->sq_ft_rate, $vService?->sq_ft_rate, $orgOptOverride['vendor_sq_ft_rate'] ?? null, $orgOverride?->vendor_sq_ft_rate ?? null, $option?->vendor_sq_ft_rate, $service->service->vendor_sq_ft_rate ?? null);
-            $minPrice = $resolveAttr($vOption?->min_price, $vService?->min_price, $orgOptOverride['vendor_min_price'] ?? null, $orgOverride?->vendor_min_price ?? null, $option?->vendor_min_price, $service->service->vendor_min_price ?? null);
-
-            $propertySqFt = 0;
-            if (isset($service->order->property->sq_ft) && (float)$service->order->property->sq_ft > 0) {
-                $propertySqFt = (float)$service->order->property->sq_ft;
-            } elseif (isset($service->order->property->square_footage) && (float)$service->order->property->square_footage > 0) {
-                $propertySqFt = (float)$service->order->property->square_footage;
+                $travelCost = round((float) $slot->distance * (float) $slot->km_price, 2);
             }
 
             return [
                 'service' => $service,
-                'vendor_pay_amount' => $vendorPayAmount,
-                'pay_type' => $payType,
-                'sq_ft_rate' => $sqFtRate,
-                'min_price' => $minPrice,
-                'property_sq_ft' => $propertySqFt,
+                'vendor_pay_amount' => $payDetails['amount'],
+                'pay_type' => $payDetails['pay_type'],
+                'sq_ft_rate' => $payDetails['sq_ft_rate'],
+                'min_price' => $payDetails['min_price'],
+                'min_price_applied' => $payDetails['min_price_applied'],
+                'property_sq_ft' => $payDetails['property_sq_ft'],
+                'payable_sq_ft' => $payDetails['payable_sq_ft'],
+                'other_areas_sq_ft' => $payDetails['other_areas_sq_ft'],
+                'free_allowance_limit' => $payDetails['free_allowance_limit'],
+                'excess_other_sq_ft' => $payDetails['excess_other_sq_ft'],
+                'allowance_enabled' => $payDetails['allowance_enabled'],
                 'travel_cost' => $travelCost,
-                'slot' => $slot
+                'slot' => $slot,
             ];
-        });
+        })->filter()->values();
 
         $totalServices = $items->sum('vendor_pay_amount');
 
@@ -1144,29 +1246,11 @@ class VendorBillingController extends Controller
         $startOfMonth = $now->copy()->startOfMonth();
         $endOfMonth = $now->copy()->endOfMonth();
 
-        $currentDate = $now->format('Y-m-d');
-        $currentTime = $now->format('H:i');
         $organizationId = $request->query('organization_id');
 
-        $unbilledQuery = OrderService::join('order_slots', function($join) {
-                $join->on('order_slots.order_id', '=', 'order_services.order_id')
-                     ->on('order_slots.service_id', '=', 'order_services.service_id');
-            })
-            ->whereNull('order_services.vendor_invoice_id')
-            ->whereNotNull('order_services.vendor_id')
-            ->where(function($q) use ($currentDate, $currentTime) {
-                $q->where('order_slots.date', '<', $currentDate)
-                  ->orWhere(function($sub) use ($currentDate, $currentTime) {
-                      $sub->where('order_slots.date', '=', $currentDate)
-                          ->where('order_slots.start_time', '<=', $currentTime);
-                  });
-            });
-
-        if ($organizationId && $organizationId !== 'all') {
-            $unbilledQuery->where('order_services.organization_id', $organizationId);
-        }
-
-        $unbilledServices = $unbilledQuery->with(['service', 'order.property'])->get();
+        $unbilledServices = $this->buildBillableServicesQuery(null, null, $organizationId)
+            ->with(['service', 'option', 'order.property', 'order.areas'])
+            ->get();
 
         $unbilledTotal = 0;
         foreach ($unbilledServices as $service) {

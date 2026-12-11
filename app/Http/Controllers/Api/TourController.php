@@ -39,6 +39,7 @@ use App\Models\MatterportRenewal;
 use App\Models\Invoice;
 use App\Models\Notification;
 use App\Models\Organization;
+use App\Models\PrintRequest;
 use App\Services\StripeResolverService;
 use App\Services\EmailDispatchService;
 use App\Services\SettingsService;
@@ -385,7 +386,7 @@ class TourController extends Controller
             $tour->loadMissing([
                 'files' => function ($query) use ($includeHidden) {
                     if (!$includeHidden) $query->where('is_hidden', false);
-                    $query->with('service');
+                    $query->with('service.category');
                 },
                 'links' => function ($query) use ($includeHidden) {
                     if (!$includeHidden) $query->where('is_hidden', false);
@@ -484,8 +485,10 @@ class TourController extends Controller
             'slide_show.transitions' => 'nullable|string',
             'slide_show.background_audio' => 'nullable|string',
             'slide_show.auto_play' => 'nullable',
+            'slide_show.auto_play_configured' => 'nullable|boolean',
             'slide_show.video_overlay' => 'nullable',
-            'slide_show.hero_type' => 'nullable|string',
+            'slide_show.realtor_branding' => 'nullable|boolean',
+            'slide_show.hero_type' => 'nullable|in:slideshow,single_photo,video',
             'slide_show.hero_video_uuid' => 'nullable|string',
             'slide_show.pan_adjust' => 'nullable',
 
@@ -531,10 +534,14 @@ class TourController extends Controller
                     $effectiveSlideShow = [
                         'slide_delay' => 4000,
                         'transitions' => $effectiveDefaults['transition_effect'][0] ?? 'fade-in',
-                        'background_audio' => (!empty($effectiveDefaults['default_audio_uuid'])) ? $effectiveDefaults['default_audio_uuid'] : ((!empty($effectiveDefaults['default_song'])) ? $effectiveDefaults['default_song'] : 'none'),
+                        'background_audio' => !empty($effectiveDefaults['music_enabled'])
+                            ? ((!empty($effectiveDefaults['default_audio_uuid'])) ? $effectiveDefaults['default_audio_uuid'] : ((!empty($effectiveDefaults['default_song'])) ? $effectiveDefaults['default_song'] : 'none'))
+                            : 'none',
                         'auto_play' => $effectiveDefaults['autoplay_enabled'] ?? true,
+                        'auto_play_configured' => false,
                         'video_overlay' => $effectiveDefaults['video_slideshow_enabled'] ?? true,
-                        'hero_type' => 'slideshow',
+                        'realtor_branding' => true,
+                        'hero_type' => $effectiveDefaults['hero_type'] ?? 'slideshow',
                     ];
                 }
 
@@ -839,8 +846,10 @@ class TourController extends Controller
             'slide_show.transitions' => 'nullable|string',
             'slide_show.background_audio' => 'nullable|string',
             'slide_show.auto_play' => 'nullable',
+            'slide_show.auto_play_configured' => 'nullable|boolean',
             'slide_show.video_overlay' => 'nullable',
-            'slide_show.hero_type' => 'nullable|string',
+            'slide_show.realtor_branding' => 'nullable|boolean',
+            'slide_show.hero_type' => 'nullable|in:slideshow,single_photo,video',
             'slide_show.hero_video_uuid' => 'nullable|string',
             'slide_show.pan_adjust' => 'nullable',
         ]);
@@ -893,6 +902,7 @@ class TourController extends Controller
             $tour->save();
             // Track newly approved files to notify the agent
             $newlyApprovedFilesByService = [];
+            $newlyAgentApprovedPdfFiles = [];
 
             // Handle files
             if (isset($data['files'])) {
@@ -921,6 +931,7 @@ class TourController extends Controller
                         $file = $tour->files()->where('uuid', $fileData['uuid'])->first();
                         if ($file) {
                             $wasAdminApproved = (bool) $file->is_admin_approved;
+                            $wasAgentApproved = (bool) $file->is_agent_approved;
                             if (isset($fileData['file'])) {
                                 // Store new file
                                 $filePath = $fileData['file']->store('tours/files', 'public');
@@ -928,6 +939,11 @@ class TourController extends Controller
                             }
 
                             $file->update($fileData);
+
+                            // Detect if a PDF file transitioned to agent approved (Design & Print flow)
+                            if ($file->type === 'pdf' && !$wasAgentApproved && !empty($fileData['is_agent_approved'])) {
+                                $newlyAgentApprovedPdfFiles[] = $file;
+                            }
 
                             // Detect if file transitioned to admin approved
                             $isAdminUser = auth()->user() instanceof \App\Models\User;
@@ -1076,6 +1092,76 @@ class TourController extends Controller
             }
 
             DB::commit();
+
+            // Create/update PrintRequest when an agent approves a Design & Print PDF
+            if (!empty($newlyAgentApprovedPdfFiles)) {
+                try {
+                    $tour->loadMissing(['orders.agent', 'orders.property', 'orders.services.service.category', 'orders.services.option']);
+                    $order = $tour->orders ?? $tour->order;
+
+                    if ($order && $order->agent && $order->property) {
+                        foreach ($newlyAgentApprovedPdfFiles as $pdfFile) {
+                            $orderService = $pdfFile->service_id
+                                ? $order->services->firstWhere('service_id', $pdfFile->service_id)
+                                : null;
+
+                            $svcType = strtolower((string) ($orderService?->service?->type ?? ''));
+                            $svcCat = strtolower((string) ($orderService?->service?->category?->name ?? ''));
+                            if ($orderService && $svcType !== 'design_and_print' && $svcCat !== 'print') {
+                                continue;
+                            }
+
+                            $copies = $orderService?->option?->quantity;
+                            if (!$copies && !empty($orderService?->custom)) {
+                                if (preg_match('/\d+/', (string) $orderService->custom, $m)) {
+                                    $copies = (int) $m[0];
+                                }
+                            }
+                            if (!$copies && !empty($orderService?->option?->title)) {
+                                if (preg_match('/\d+/', (string) $orderService->option->title, $m)) {
+                                    $copies = (int) $m[0];
+                                }
+                            }
+                            $copies = max(1, (int) ($copies ?: 1));
+
+                            $existingReq = PrintRequest::where('tour_file_id', $pdfFile->uuid)
+                                ->whereNotIn('status', ['Completed', 'Cancelled'])
+                                ->latest()
+                                ->first();
+
+                            if ($existingReq) {
+                                $existingReq->update([
+                                    'copies' => $copies,
+                                    'option_id' => $orderService?->option?->uuid ?? $existingReq->option_id,
+                                    'amount' => $orderService?->amount ?? $orderService?->option?->amount ?? $existingReq->amount,
+                                    'is_read' => false,
+                                    'read_at' => null,
+                                ]);
+                            } else {
+                                $printRequest = PrintRequest::create([
+                                    'organization_id' => $order->organization_id,
+                                    'feature_sheet_id' => null,
+                                    'tour_file_id' => $pdfFile->uuid,
+                                    'agent_id' => $order->agent->uuid,
+                                    'property_id' => $order->property->uuid,
+                                    'tour_id' => $tour->uuid,
+                                    'copies' => $copies,
+                                    'option_id' => $orderService?->option?->uuid,
+                                    'amount' => $orderService?->amount ?? $orderService?->option?->amount,
+                                    'with_bleed' => false,
+                                    'additional_info' => null,
+                                    'status' => 'Pending',
+                                    'is_read' => false,
+                                    'read_at' => null,
+                                ]);
+                                PrintRequestController::notifyAdminNewPrintRequest($printRequest, null);
+                            }
+                        }
+                    }
+                } catch (\Throwable $prEx) {
+                    Log::warning('Failed creating PrintRequest for agent-approved PDF: ' . $prEx->getMessage());
+                }
+            }
 
             // If media was approved by Admin, send notification & email to Agent when target quantity is reached
             if (!empty($newlyApprovedFilesByService)) {
@@ -1443,7 +1529,7 @@ class TourController extends Controller
             $tours = Tour::with([
                 'files' => function ($query) use ($includeHidden) {
                     if (!$includeHidden) $query->where('is_hidden', false);
-                    $query->with('service');
+                    $query->with('service.category');
                 },
                 'links' => function ($query) use ($includeHidden) {
                     if (!$includeHidden) $query->where('is_hidden', false);
@@ -1488,7 +1574,11 @@ class TourController extends Controller
                 }
 
                 $tour->files->transform(function ($file) use ($isAdminOrVendor, $isPaidOrder) {
-                    $isFloorPlan = $file->type === 'pdf' || 
+                    $isDesignAndPrint = $file->type === 'pdf' && $file->service && (
+                        strtolower((string) ($file->service->type ?? '')) === 'design_and_print' ||
+                        strtolower((string) ($file->service->category->name ?? '')) === 'print'
+                    );
+                    $isFloorPlan = ($file->type === 'pdf' && !$isDesignAndPrint) ||
                         ($file->service && (
                             stripos($file->service->name, 'floor plan') !== false ||
                             stripos($file->service->name, 'floorplan') !== false
@@ -1503,6 +1593,9 @@ class TourController extends Controller
                         $file->variant_urls = null;
                         $file->download_url = null;
                         $file->url = null;
+                    } elseif (!$isAdminOrVendor && $isDesignAndPrint && !$isPaid) {
+                        // Design & Print PDF: allow in-app view-only preview url, keep download_url null
+                        $file->download_url = null;
                     } else {
                         // Generate download endpoint URL instead of direct file URL
                         $file->download_url = url("/api/tours/files/{$file->uuid}/download");
@@ -3347,13 +3440,17 @@ class TourController extends Controller
             }
             if ($tour->files) {
                 $tour->files->transform(function ($file) use ($isPaidOrder) {
-                    $isFloorPlan = $file->type === 'pdf' ||
+                    $isDesignAndPrint = $file->service && (
+                        strtolower((string) ($file->service->type ?? '')) === 'design_and_print' ||
+                        strtolower((string) ($file->service->category->name ?? '')) === 'print'
+                    );
+                    $isFloorPlan = ($file->type === 'pdf' && !$isDesignAndPrint) ||
                         ($file->service && (
                             stripos($file->service->name, 'floor plan') !== false ||
                             stripos($file->service->name, 'floorplan') !== false
                         ));
                     $isPaid = ($file->service_id ? $file->is_paid : ($file->is_paid || $isPaidOrder)) || !empty($file->is_complimentary);
-                    if ($isFloorPlan && !$isPaid) {
+                    if (($isFloorPlan || ($isDesignAndPrint && auth()->user() === null)) && !$isPaid) {
                         $file->file_path = null;
                         $file->variants = [];
                         $file->variant_urls = null;

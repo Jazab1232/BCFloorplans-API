@@ -821,6 +821,7 @@ class AgentController extends Controller
             'transition_effect' => 'sometimes|array',
             'layout_option' => 'sometimes|string',
             'video_slideshow_enabled' => 'sometimes|boolean',
+            'hero_type' => 'sometimes|in:slideshow,single_photo,video',
             'letterbox_correction' => 'sometimes|boolean',
             'aspect_ratio' => 'sometimes|string',
             'autoplay_enabled' => 'sometimes|boolean',
@@ -853,6 +854,34 @@ class AgentController extends Controller
     }
 
     /**
+     * DELETE agent default tour settings (reset to Organization/Global defaults)
+     */
+    public function resetTourSettings(Request $request, ?string $uuid = null): JsonResponse
+    {
+        $agent = $this->resolveTargetAgent($uuid);
+        if (!$agent) {
+            return response()->json(['status' => false, 'message' => 'Agent not found'], 404);
+        }
+
+        $agent->tour_settings = null;
+        $agent->save();
+
+        $settingsService = app(\App\Services\SettingsService::class);
+        $orgUuid = $agent->organization?->uuid;
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Agent tour settings reset to organization defaults',
+            'data' => [
+                'agent_uuid' => $agent->uuid,
+                'tour_settings' => null,
+                'effective_tour_settings' => $settingsService->getEffectiveTourSettings($orgUuid, $agent->uuid),
+                'org_defaults' => $settingsService->getEffectiveTourSettings($orgUuid, null),
+            ]
+        ]);
+    }
+
+    /**
      * GET agent tour appearance (with hierarchy: Agent -> Org -> Global)
      */
     public function getTourAppearance(Request $request, ?string $uuid = null): JsonResponse
@@ -878,6 +907,34 @@ class AgentController extends Controller
     }
 
     /**
+     * DELETE agent tour appearance (reset to Organization/Global defaults)
+     */
+    public function resetTourAppearance(Request $request, ?string $uuid = null): JsonResponse
+    {
+        $agent = $this->resolveTargetAgent($uuid);
+        if (!$agent) {
+            return response()->json(['status' => false, 'message' => 'Agent not found'], 404);
+        }
+
+        $agent->tour_appearance = null;
+        $agent->save();
+
+        $settingsService = app(\App\Services\SettingsService::class);
+        $orgUuid = $agent->organization?->uuid;
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Agent tour appearance reset to organization defaults',
+            'data' => [
+                'agent_uuid' => $agent->uuid,
+                'tour_appearance' => null,
+                'effective_tour_appearance' => $settingsService->getEffectiveTourAppearance($orgUuid, $agent->uuid),
+                'org_defaults' => $settingsService->getEffectiveTourAppearance($orgUuid, null),
+            ]
+        ]);
+    }
+
+    /**
      * PUT/POST agent tour appearance
      */
     public function updateTourAppearance(Request $request, ?string $uuid = null): JsonResponse
@@ -891,6 +948,7 @@ class AgentController extends Controller
             'tour_appearance' => 'sometimes|array',
             'pageBg' => 'nullable|string|regex:/^#[0-9A-Fa-f]{6}$/',
             'pageText' => 'nullable|string|regex:/^#[0-9A-Fa-f]{6}$/',
+            'propertyTitleColor' => 'nullable|string|regex:/^#[0-9A-Fa-f]{6}$/',
             'sidebarBg' => 'nullable|string|regex:/^#[0-9A-Fa-f]{6}$/',
             'sidebarText' => 'nullable|string|regex:/^#[0-9A-Fa-f]{6}$/',
             'sidebarHoverBg' => 'nullable|string|regex:/^#[0-9A-Fa-f]{6}$/',

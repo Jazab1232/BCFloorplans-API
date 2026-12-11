@@ -249,9 +249,14 @@ class TourFile extends Model
             }
         }
 
-        // Expose url and file_path for PDFs and documents if paid, complimentary, or requested by admin/vendor
+        // Expose url and file_path for PDFs and documents if paid, complimentary, admin/vendor,
+        // or authenticated user previewing a Design & Print sheet PDF
         if (in_array($this->type, ['pdf', 'document'])) {
-            if ($this->is_paid || $this->is_complimentary || $isAdminOrVendor || $orderReleased) {
+            $isDesignAndPrint = $this->type === 'pdf' && $this->service && (
+                strtolower((string) ($this->service->type ?? '')) === 'design_and_print' ||
+                strtolower((string) ($this->service->category?->name ?? '')) === 'print'
+            );
+            if ($this->is_paid || $this->is_complimentary || $isAdminOrVendor || $orderReleased || ($isDesignAndPrint && $user !== null)) {
                 $array['url'] = $this->url;
                 $array['file_path'] = $this->file_path;
             }

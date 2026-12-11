@@ -92,6 +92,7 @@ class SettingsService
             'transition_effect' => ['kenburns'],
             'layout_option' => 'standard',
             'video_slideshow_enabled' => true,
+            'hero_type' => 'slideshow',
             'letterbox_correction' => true,
             'aspect_ratio' => '16:9',
             'autoplay_enabled' => true,
@@ -159,6 +160,7 @@ class SettingsService
         $effective = [
             'pageBg' => '#EFEFEF',
             'pageText' => '#6D6D6D',
+            'propertyTitleColor' => '#FFFFFF',
             'sidebarBg' => '#E4E4E4',
             'sidebarText' => '#6D6D6D',
             'sidebarHoverBg' => '#f4f4f5',
