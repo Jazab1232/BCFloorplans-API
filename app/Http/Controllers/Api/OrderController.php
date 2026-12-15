@@ -4045,16 +4045,34 @@ private function createOrderNotification($order, array $changes)
             $lat = $request->query('latitude') ? (float)$request->query('latitude') : null;
             $lng = $request->query('longitude') ? (float)$request->query('longitude') : null;
 
-            $timezone = 'America/Vancouver';
+            $timezone = $request->query('timezone');
+            if (empty($timezone) || !in_array($timezone, timezone_identifiers_list(), true)) {
+                $timezone = 'America/Vancouver';
+            }
 
             if ($propertyId) {
                 $property = Property::where('uuid', $propertyId)->first();
-                if ($property && !empty($property->province)) {
-                    $timezone = match (strtoupper(trim($property->province))) {
-                        'AB', 'ALBERTA' => 'America/Edmonton',
-                        'ON', 'ONTARIO', 'QC', 'QUEBEC' => 'America/Toronto',
-                        default => 'America/Vancouver',
-                    };
+                if ($property) {
+                    if ($lat === null) {
+                        $lat = $property->latitude ?? $property->map_center_lat ?? null;
+                    }
+                    if ($lng === null) {
+                        $lng = $property->longitude ?? $property->map_center_lng ?? null;
+                    }
+                    if (empty($request->query('timezone')) && !empty($property->province)) {
+                        $timezone = match (strtoupper(trim($property->province))) {
+                            'AB', 'ALBERTA' => 'America/Edmonton',
+                            'ON', 'ONTARIO', 'QC', 'QUEBEC' => 'America/Toronto',
+                            default => 'America/Vancouver',
+                        };
+                    }
+                }
+            } elseif (empty($request->query('timezone')) && !empty($address)) {
+                $upperAddr = strtoupper($address);
+                if (preg_match('/,\s*(AB|ALBERTA)\b/', $upperAddr)) {
+                    $timezone = 'America/Edmonton';
+                } elseif (preg_match('/,\s*(ON|ONTARIO|QC|QUEBEC)\b/', $upperAddr)) {
+                    $timezone = 'America/Toronto';
                 }
             }
 
@@ -4086,12 +4104,16 @@ private function createOrderNotification($order, array $changes)
         $lat = null;
         $lng = null;
 
-        if ($property && !empty($property->province)) {
-            $timezone = match (strtoupper(trim($property->province))) {
-                'AB', 'ALBERTA' => 'America/Edmonton',
-                'ON', 'ONTARIO', 'QC', 'QUEBEC' => 'America/Toronto',
-                default => 'America/Vancouver',
-            };
+        if ($property) {
+            $lat = $property->latitude ?? $property->map_center_lat ?? null;
+            $lng = $property->longitude ?? $property->map_center_lng ?? null;
+            if (!empty($property->province)) {
+                $timezone = match (strtoupper(trim($property->province))) {
+                    'AB', 'ALBERTA' => 'America/Edmonton',
+                    'ON', 'ONTARIO', 'QC', 'QUEBEC' => 'America/Toronto',
+                    default => 'America/Vancouver',
+                };
+            }
         }
 
         $serviceIds = array_filter(array_column($slots, 'service_id'));
@@ -4162,7 +4184,10 @@ private function createOrderNotification($order, array $changes)
         foreach ($twilightGroups as $group) {
             $date = $group['date'];
             $window = $twilightService->calculateSunsetWindow($date, $lat, $lng, $timezone);
-            $midMins = (int) round(($group['start_mins'] + $group['end_mins']) / 2);
+            $durationMins = max(15, $group['end_mins'] - $group['start_mins']);
+            $prepMins = max(0, $durationMins - 60);
+            $shootStartMins = $group['start_mins'] + $prepMins;
+            $midMins = (int) round(($shootStartMins + $group['end_mins']) / 2);
             $midTime = sprintf('%02d:%02d', intdiv($midMins, 60) % 24, $midMins % 60);
 
             if (!$twilightService->isSlotInTwilightWindow($midTime, $window)) {

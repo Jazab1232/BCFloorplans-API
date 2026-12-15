@@ -57,6 +57,8 @@ class TwilightCalculatorService
             'formatted_sunset' => $sunsetCarbon->format('g:i A'),
             'formatted_window' => $windowStartCarbon->format('g:i A') . ' – ' . $windowEndCarbon->format('g:i A'),
             'timezone' => $tz,
+            'latitude' => $lat,
+            'longitude' => $lng,
         ];
     }
 
