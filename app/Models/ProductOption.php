@@ -8,6 +8,7 @@ use Illuminate\Support\Str;
 class ProductOption extends Model
 {
     protected $fillable = [
+        'uuid',
         'service_id',
         'title',
         'quantity',

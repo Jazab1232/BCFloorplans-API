@@ -100,7 +100,7 @@ class ServiceController extends Controller
             'name' => 'required|string|max:255',
             'type' => 'nullable|string|max:50',
             'category_id' => 'required|exists:service_categories,id',
-            'thumbnail' => 'nullable|file|mimes:jpeg,png,jpg,gif,svg,webp,avif,bmp|max:20480',
+            'thumbnail' => $this->thumbnailValidationRule(),
             'description' => 'nullable|string',
             'is_travel_required' => 'nullable|boolean',
             'gst_enabled' => 'nullable|boolean',
@@ -140,7 +140,6 @@ class ServiceController extends Controller
             'add_ons.*.title' => 'required_with:add_ons|string|max:255',
             'add_ons.*.amount' => 'required_with:add_ons|numeric|min:0',
         ], [
-            'thumbnail.mimes' => 'Thumbnail must be a valid image format (JPEG, PNG, JPG, GIF, SVG, WebP, AVIF, BMP).',
             'thumbnail.max' => 'Thumbnail image may not be larger than 20MB.',
             'product_options.array' => 'Product options must be an array.',
             'product_options.*.title.required_with' => 'Each product option must have a title.',
@@ -201,7 +200,10 @@ class ServiceController extends Controller
                     Log::error("Failed to upload service thumbnail: " . $e->getMessage());
                     return response()->json([
                         'success' => false,
-                        'message' => 'Failed to process thumbnail image: ' . $e->getMessage()
+                        'message' => 'Failed to process thumbnail image: ' . $e->getMessage(),
+                        'errors' => [
+                            'thumbnail' => ['Failed to process thumbnail image: ' . $e->getMessage()]
+                        ]
                     ], 422);
                 }
             }
@@ -327,7 +329,7 @@ class ServiceController extends Controller
             'name' => 'sometimes|string|max:255',
             'type' => 'sometimes|nullable|string|max:50',
             'category_id' => 'sometimes|exists:service_categories,id',
-            'thumbnail' => 'nullable|file|mimes:jpeg,png,jpg,gif,svg,webp,avif,bmp|max:20480',
+            'thumbnail' => $this->thumbnailValidationRule(),
             'description' => 'nullable|string',
             'background_color' => 'nullable|string',
             'border_color' => 'nullable|string',
@@ -345,7 +347,7 @@ class ServiceController extends Controller
             'increment_duration_mins' => 'nullable|integer|min:0',
             'increment_sq_ft' => 'nullable|integer|min:0',
             'product_options' => 'sometimes|array',
-            'product_options.*.uuid' => 'sometimes|string|exists:product_options,uuid',
+            'product_options.*.uuid' => 'sometimes|nullable|string|max:255',
             'product_options.*.title' => 'required_with:product_options|string|max:255',
             'product_options.*.quantity' => 'nullable|integer',
             'product_options.*.sq_ft_range' => 'nullable|string',
@@ -371,10 +373,8 @@ class ServiceController extends Controller
             'add_ons.*.title' => 'required_with:add_ons|string|max:255',
             'add_ons.*.amount' => 'required_with:add_ons|numeric|min:0',
         ], [
-            'thumbnail.mimes' => 'Thumbnail must be a valid image format (JPEG, PNG, JPG, GIF, SVG, WebP, AVIF, BMP).',
             'thumbnail.max' => 'Thumbnail image may not be larger than 20MB.',
             'product_options.array' => 'Product options must be an array.',
-            'product_options.*.uuid.exists' => 'The selected product option does not exist.',
             'product_options.*.title.required_with' => 'Each product option must have a title.',
             'product_options.*.title.string' => 'The title of each product option must be a string.',
             'product_options.*.title.max' => 'The title of each product option may not exceed 255 characters.',
@@ -406,16 +406,7 @@ class ServiceController extends Controller
             $data = $validator->validated();
 
             if ($request->hasFile('thumbnail')) {
-                // Delete old file from S3 if exists
-                if (isset($service) && $service->thumbnail && !str_starts_with($service->thumbnail, 'http')) {
-                    $oldS3Key = str_contains($service->thumbnail, '/') ? $service->thumbnail : "services/{$service->uuid}/{$service->thumbnail}";
-                    try {
-                        Storage::disk('s3')->delete($oldS3Key);
-                        Log::info("Deleted old thumbnail for service {$service->uuid}: {$service->thumbnail}");
-                    } catch (\Throwable $e) {
-                        Log::warning("Could not delete old thumbnail: " . $e->getMessage());
-                    }
-                }
+                $oldThumbnail = $service->thumbnail ?? null;
                 $file = $request->file('thumbnail');
                 try {
                     $data['thumbnail'] = $this->uploadAndOptimizeThumbnail($file, $service->uuid);
@@ -423,8 +414,22 @@ class ServiceController extends Controller
                     Log::error("Failed to upload updated service thumbnail: " . $e->getMessage());
                     return response()->json([
                         'success' => false,
-                        'message' => 'Failed to process thumbnail image: ' . $e->getMessage()
+                        'message' => 'Failed to process thumbnail image: ' . $e->getMessage(),
+                        'errors' => [
+                            'thumbnail' => ['Failed to process thumbnail image: ' . $e->getMessage()]
+                        ]
                     ], 422);
+                }
+
+                // Delete old file from S3 only after the new upload succeeds
+                if ($oldThumbnail && !str_starts_with($oldThumbnail, 'http')) {
+                    $oldS3Key = str_contains($oldThumbnail, '/') ? $oldThumbnail : "services/{$service->uuid}/{$oldThumbnail}";
+                    try {
+                        Storage::disk('s3')->delete($oldS3Key);
+                        Log::info("Deleted old thumbnail for service {$service->uuid}: {$oldThumbnail}");
+                    } catch (\Throwable $e) {
+                        Log::warning("Could not delete old thumbnail: " . $e->getMessage());
+                    }
                 }
             }
 
@@ -826,6 +831,78 @@ class ServiceController extends Controller
         }
     }
 
+    private function thumbnailValidationRule(): array
+    {
+        return [
+            'nullable',
+            'file',
+            'max:20480',
+            function (string $attribute, $value, \Closure $fail) {
+                if (!$value instanceof \Illuminate\Http\UploadedFile || !$value->isValid()) {
+                    $fail('The thumbnail failed to upload. Please try a smaller image file.');
+                    return;
+                }
+
+                $ext = strtolower((string) $value->getClientOriginalExtension());
+                $mime = strtolower((string) $value->getMimeType());
+                $rasterExtensions = ['jpeg', 'jpg', 'png', 'gif', 'webp', 'avif', 'bmp', 'jfif', 'tif', 'tiff', 'ico', 'heic', 'heif'];
+
+                if (in_array($ext, $rasterExtensions, true) && (str_starts_with($mime, 'image/') || $mime === 'application/octet-stream')) {
+                    return;
+                }
+
+                if (in_array($ext, ['svg', 'svgz'], true) || str_contains($mime, 'svg')) {
+                    if (str_contains($mime, 'svg')) {
+                        return;
+                    }
+                    $head = @file_get_contents($value->getRealPath(), false, null, 0, 2048);
+                    if (is_string($head) && stripos($head, '<svg') !== false) {
+                        return;
+                    }
+                }
+
+                if ($ext === '' && str_starts_with($mime, 'image/')) {
+                    return;
+                }
+
+                $fail('Thumbnail must be a valid image format (JPEG, PNG, JPG, GIF, SVG, WebP, AVIF, BMP).');
+            },
+        ];
+    }
+
+    private function putThumbnailToS3(string $s3Path, string $contents, string $contentType): void
+    {
+        $disk = Storage::disk('s3');
+        $uploaded = false;
+
+        try {
+            $uploaded = (bool) $disk->put($s3Path, $contents, [
+                'visibility' => 'public',
+                'ContentType' => $contentType,
+            ]);
+            if (!$uploaded) {
+                Log::warning("S3 upload with public visibility returned false for {$s3Path}. Retrying without visibility ACL.");
+            }
+        } catch (\Throwable $e) {
+            Log::warning("S3 public ACL upload failed for {$s3Path}: {$e->getMessage()}. Retrying without ACL.");
+            $uploaded = false;
+        }
+
+        if (!$uploaded) {
+            try {
+                $uploaded = (bool) $disk->put($s3Path, $contents, [
+                    'ContentType' => $contentType,
+                ]);
+            } catch (\Throwable $e) {
+                throw new \RuntimeException("Failed to upload thumbnail to S3 storage: " . $e->getMessage(), 0, $e);
+            }
+        }
+
+        if (!$uploaded) {
+            throw new \RuntimeException("Failed to upload thumbnail to S3 storage.");
+        }
+    }
+
     /**
      * Upload and optimize service thumbnail.
      * SVGs are preserved as vector files.
@@ -833,23 +910,32 @@ class ServiceController extends Controller
      */
     private function uploadAndOptimizeThumbnail($file, string $serviceUuid): string
     {
-        $extension = strtolower($file->getClientOriginalExtension());
-        $mimeType = $file->getMimeType();
+        $extension = strtolower($file->getClientOriginalExtension() ?: ($file->guessExtension() ?: 'jpg'));
+        $mimeType = (string) $file->getMimeType();
+        $rawBytes = $file->get();
+        if (!is_string($rawBytes) || $rawBytes === '') {
+            $rawBytes = file_get_contents($file->getRealPath());
+        }
+        if (!is_string($rawBytes) || $rawBytes === '') {
+            throw new \RuntimeException("Unable to read uploaded thumbnail file contents.");
+        }
 
         // 1. Vector SVGs: save raw
         if ($extension === 'svg' || str_contains($mimeType, 'svg')) {
             $filename = Str::uuid() . '.svg';
             $s3Path = "services/{$serviceUuid}/{$filename}";
-            Storage::disk('s3')->put($s3Path, file_get_contents($file), [
-                'visibility' => 'public',
-                'ContentType' => 'image/svg+xml'
-            ]);
+            $this->putThumbnailToS3($s3Path, $rawBytes, 'image/svg+xml');
             Log::info("Service {$serviceUuid} : Uploaded SVG thumbnail to {$s3Path}");
             return $filename;
         }
 
         // 2. Raster images: downscale proportionally to max 1024px width
         try {
+            $imageInfo = @getimagesize($file->getRealPath());
+            if (is_array($imageInfo) && isset($imageInfo[0], $imageInfo[1]) && ((int) $imageInfo[0] * (int) $imageInfo[1]) > 25_000_000) {
+                throw new \RuntimeException("Image dimensions too large for GD optimization");
+            }
+
             $image = Image::read($file->getRealPath());
 
             if ($image->width() > 1024) {
@@ -870,20 +956,14 @@ class ServiceController extends Controller
                 $contentType = 'image/webp';
             }
 
-            Storage::disk('s3')->put($s3Path, $encoded, [
-                'visibility' => 'public',
-                'ContentType' => $contentType
-            ]);
+            $this->putThumbnailToS3($s3Path, $encoded, $contentType);
             Log::info("Service {$serviceUuid} : Optimized and uploaded thumbnail to {$s3Path}");
             return $filename;
         } catch (\Throwable $e) {
             Log::warning("Service {$serviceUuid} : Image optimization failed ({$e->getMessage()}). Falling back to direct upload.");
             $filename = Str::uuid() . '.' . $extension;
             $s3Path = "services/{$serviceUuid}/{$filename}";
-            Storage::disk('s3')->put($s3Path, file_get_contents($file), [
-                'visibility' => 'public',
-                'ContentType' => $mimeType ?: 'image/jpeg'
-            ]);
+            $this->putThumbnailToS3($s3Path, $rawBytes, $mimeType ?: 'image/jpeg');
             return $filename;
         }
     }
@@ -1041,6 +1121,7 @@ class ServiceController extends Controller
                         'increment_sq_ft' => $optOverride['increment_sq_ft'] ?? null,
                     ]);
                     $newOpt->id = $service->id * 10000 + ($idx + 1);
+                    $newOpt->uuid = $optUuid ?: Str::uuid()->toString();
                     $customizedOptions->push($newOpt);
                 }
             }

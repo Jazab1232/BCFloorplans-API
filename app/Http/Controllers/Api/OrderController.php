@@ -276,14 +276,14 @@ class OrderController extends Controller
             'slots.*.show_all_vendors' => 'sometimes|boolean',
             'slots.*.schedule_override' => 'sometimes|boolean',
             'slots.*.recommend_time' => 'sometimes|boolean',
-            'slots.*.travel' => 'nullable|string',
+            'slots.*.travel' => 'nullable|string|max:255',
             'slots.*.start_time' => 'required_with:slots|string',
             'slots.*.end_time' => 'required_with:slots|string',
-            'slots.*.est_time' => 'nullable|string',
-            'slots.*.distance' => 'nullable|string',
-            'slots.*.km_price' => 'nullable|string',
+            'slots.*.est_time' => 'nullable',
+            'slots.*.distance' => 'nullable',
+            'slots.*.km_price' => 'nullable',
             'slots.*.custom_duration' => 'nullable|integer|min:1',
-            'slots.*.buffer_minutes' => 'nullable|integer|min:0',
+            'slots.*.buffer_minutes' => 'nullable|numeric|min:0',
             'slots.*.date' => 'required_with:slots',
         ]);
 
@@ -626,6 +626,9 @@ class OrderController extends Controller
                     $slotsByVendorAndDate[$slot['vendor_id']][$slot['date']][] = [
                         'start_time' => Carbon::parse($slot['start_time'])->format('H:i'),
                         'end_time' => Carbon::parse($slot['end_time'])->format('H:i'),
+                        'buffer_minutes' => isset($slot['buffer_minutes']) && is_numeric($slot['buffer_minutes'])
+                            ? (int)$slot['buffer_minutes']
+                            : 0,
                     ];
                 }
 
@@ -993,10 +996,11 @@ class OrderController extends Controller
         'slots.*.end_time' => 'required_with:slots|string',
         'slots.*.custom_duration' => 'nullable|numeric|min:15',
         'slots.*.custom_end_time' => 'nullable|string',
+        'slots.*.travel' => 'nullable|string|max:255',
         'slots.*.buffer_minutes' => 'nullable|numeric|min:0',
-        'slots.*.est_time' => 'nullable|string',
-        'slots.*.distance' => 'nullable|string',
-        'slots.*.km_price' => 'nullable|string',
+        'slots.*.est_time' => 'nullable',
+        'slots.*.distance' => 'nullable',
+        'slots.*.km_price' => 'nullable',
         'slots.*.date' => 'required_with:slots',
         'slots.*.uuid' => 'nullable|uuid',
         'areas' => 'sometimes|array',
@@ -1216,6 +1220,9 @@ class OrderController extends Controller
                     $slotsByVendorAndDate[$slot['vendor_id']][$slot['date']][] = [
                         'start_time' => Carbon::parse($slot['start_time'])->format('H:i'),
                         'end_time' => Carbon::parse($slot['end_time'])->format('H:i'),
+                        'buffer_minutes' => isset($slot['buffer_minutes']) && is_numeric($slot['buffer_minutes'])
+                            ? (int)$slot['buffer_minutes']
+                            : 0,
                     ];
                 }
 
@@ -4469,6 +4476,7 @@ private function createOrderNotification($order, array $changes)
         $dbSlots = $dbSlotsQuery->get()->map(fn($s) => [
             'start_time' => Carbon::parse($s->start_time)->format('H:i'),
             'end_time' => Carbon::parse($s->end_time)->format('H:i'),
+            'buffer_minutes' => (int)($s->buffer_minutes ?? 0),
         ])->toArray();
 
         // Combine with request slots
@@ -4490,10 +4498,15 @@ private function createOrderNotification($order, array $changes)
             }
         }
 
-        // Check for gaps
+        // Check for gaps (allowing required travel buffer between distinct appointments)
         for ($i = 0; $i < count($allSlots) - 1; $i++) {
-            if ($allSlots[$i]['end_time'] !== $allSlots[$i+1]['start_time']) {
-                return [false, $allSlots[$i]['end_time']];
+            $prevEnd = Carbon::createFromFormat('H:i', $allSlots[$i]['end_time']);
+            $nextStart = Carbon::createFromFormat('H:i', $allSlots[$i + 1]['start_time']);
+            $gapMinutes = $prevEnd->diffInMinutes($nextStart, false);
+            $requiredBuffer = max(0, (int)($allSlots[$i + 1]['buffer_minutes'] ?? 0));
+
+            if ($gapMinutes !== $requiredBuffer) {
+                return [false, $prevEnd->copy()->addMinutes($requiredBuffer)->format('H:i')];
             }
         }
 
