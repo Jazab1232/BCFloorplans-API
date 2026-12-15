@@ -612,7 +612,12 @@ class OrderController extends Controller
                     return $slotValidationError;
                 }
 
-                $twilightError = $this->validateTwilightSlots($request->slots, $property);
+                $twilightError = $this->validateTwilightSlots(
+                    $request->slots,
+                    $property,
+                    $request->input('latitude') ? (float)$request->input('latitude') : null,
+                    $request->input('longitude') ? (float)$request->input('longitude') : null
+                );
                 if ($twilightError) {
                     if (DB::transactionLevel() > 0) {
                         DB::rollBack();
@@ -1209,7 +1214,12 @@ class OrderController extends Controller
                     return $slotValidationError;
                 }
 
-                $twilightError = $this->validateTwilightSlots($request->slots, $order->property);
+                $twilightError = $this->validateTwilightSlots(
+                    $request->slots,
+                    $order->property,
+                    $request->input('latitude') ? (float)$request->input('latitude') : null,
+                    $request->input('longitude') ? (float)$request->input('longitude') : null
+                );
                 if ($twilightError) {
                     return $twilightError;
                 }
@@ -4093,7 +4103,28 @@ private function createOrderNotification($order, array $changes)
         }
     }
 
-    private function validateTwilightSlots(?array $slots = [], $property = null): ?JsonResponse
+    private function resolveFallbackCoordinates($property = null, ?string $address = null): array
+    {
+        $city = strtoupper(trim((string)($property?->city ?? '')));
+        $province = strtoupper(trim((string)($property?->province ?? '')));
+        $addrUpper = strtoupper((string)$address);
+
+        if (str_contains($city, 'CALGARY') || str_contains($addrUpper, 'CALGARY')) {
+            return [51.0447, -114.0719];
+        }
+        if (str_contains($city, 'EDMONTON') || str_contains($addrUpper, 'EDMONTON') || in_array($province, ['AB', 'ALBERTA'], true) || preg_match('/,\s*(AB|ALBERTA)\b/', $addrUpper)) {
+            return [53.5461, -113.4938];
+        }
+        if (str_contains($city, 'MONTREAL') || str_contains($addrUpper, 'MONTREAL') || in_array($province, ['QC', 'QUEBEC'], true)) {
+            return [45.5017, -73.5673];
+        }
+        if (str_contains($city, 'TORONTO') || str_contains($addrUpper, 'TORONTO') || in_array($province, ['ON', 'ONTARIO'], true) || preg_match('/,\s*(ON|ONTARIO)\b/', $addrUpper)) {
+            return [43.6532, -79.3832];
+        }
+        return [null, null];
+    }
+
+    private function validateTwilightSlots(?array $slots = [], $property = null, ?float $reqLat = null, ?float $reqLng = null): ?JsonResponse
     {
         if (empty($slots)) {
             return null;
@@ -4101,12 +4132,16 @@ private function createOrderNotification($order, array $changes)
 
         $twilightService = app(\App\Services\TwilightCalculatorService::class);
         $timezone = 'America/Vancouver';
-        $lat = null;
-        $lng = null;
+        $lat = $reqLat;
+        $lng = $reqLng;
 
         if ($property) {
-            $lat = $property->latitude ?? $property->map_center_lat ?? null;
-            $lng = $property->longitude ?? $property->map_center_lng ?? null;
+            if ($lat === null) {
+                $lat = $property->latitude ?? $property->map_center_lat ?? null;
+            }
+            if ($lng === null) {
+                $lng = $property->longitude ?? $property->map_center_lng ?? null;
+            }
             if (!empty($property->province)) {
                 $timezone = match (strtoupper(trim($property->province))) {
                     'AB', 'ALBERTA' => 'America/Edmonton',
@@ -4114,6 +4149,12 @@ private function createOrderNotification($order, array $changes)
                     default => 'America/Vancouver',
                 };
             }
+        }
+
+        if ($lat === null || $lng === null) {
+            [$fallbackLat, $fallbackLng] = $this->resolveFallbackCoordinates($property);
+            $lat = $lat ?? $fallbackLat;
+            $lng = $lng ?? $fallbackLng;
         }
 
         $serviceIds = array_filter(array_column($slots, 'service_id'));
