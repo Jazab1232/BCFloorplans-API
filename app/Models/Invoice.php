@@ -1698,6 +1698,34 @@ class Invoice extends Model
             ->with(['items'])
             ->get();
 
+        // Collect manual custom line items added to individual service invoices so consolidated
+        // invoices include them in the corresponding service's line total (Case 46).
+        $manualCustomByServiceAndAgent = [];
+        $allNonVoidInvoices = static::where('order_id', $order->id)
+            ->whereNotIn('status', ['void', 'refunded'])
+            ->with(['items'])
+            ->get();
+        foreach ($allNonVoidInvoices as $inv) {
+            $invHasConsolidatedNote = str_starts_with($inv->notes ?? '', 'Consolidated') ||
+                                      str_starts_with($inv->notes ?? '', 'Add-on Service Invoice');
+            $invHasServiceNote = str_contains($inv->notes ?? '', 'Service Invoice:');
+            $invNonExtra = $inv->items->where('is_extra', false);
+            $invDistinctSvcIds = $invNonExtra->pluck('order_service_id')->filter()->unique();
+            $invIsService = !$invHasConsolidatedNote && ($invHasServiceNote || $invDistinctSvcIds->count() === 1);
+            if (!$invIsService || $invDistinctSvcIds->isEmpty()) {
+                continue;
+            }
+            $svcId = $invDistinctSvcIds->first();
+            $customSum = $inv->items
+                ->filter(fn($item) => ($item->meta['type'] ?? null) === 'manual_custom')
+                ->sum(fn($item) => (float)$item->amount);
+            if ($customSum != 0.0) {
+                $agentKey = (string)($inv->agent_id ?? 'default');
+                $manualCustomByServiceAndAgent[$agentKey][$svcId] =
+                    ($manualCustomByServiceAndAgent[$agentKey][$svcId] ?? 0.0) + $customSum;
+            }
+        }
+
         $allOrderServices = $order->services->filter(fn($os) => ($os->status ?? 'active') !== 'cancelled');
         $allOrderServiceIds = $allOrderServices->pluck('id')->toArray();
 
@@ -1741,8 +1769,10 @@ class Invoice extends Model
                     // os->amount stores the calculated total (e.g. 2500 sqft × $0.10 = $250).
                     // option->amount is only the per-unit RATE — never use it as the invoice amount.
                     $effectiveServiceAmount = (float)$os->amount;
+                    $agentKey = (string)($invoice->agent_id ?? 'default');
+                    $manualCustomExtra = (float)($manualCustomByServiceAndAgent[$agentKey][$os->id] ?? 0.0);
 
-                    $expectedAmount = round($effectiveServiceAmount * $multiplier, 2);
+                    $expectedAmount = round($effectiveServiceAmount * $multiplier + $manualCustomExtra, 2);
                     $serviceLabel = $os->custom ?: ($os->service->name ?? 'Service');
                     $itemDescription = $serviceLabel . ($multiplier < 1 ? " (" . ($multiplier * 100) . "%)" : "");
 

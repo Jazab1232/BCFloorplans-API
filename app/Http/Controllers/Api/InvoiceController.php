@@ -679,6 +679,15 @@ class InvoiceController extends Controller
 
             $invoice->save();
 
+            // Determine if this is a service-specific invoice so new manual items inherit its order_service_id
+            $isServiceInvoice = str_contains($invoice->notes ?? '', 'Service Invoice:') ||
+                (!str_starts_with($invoice->notes ?? '', 'Consolidated') &&
+                 !str_starts_with($invoice->notes ?? '', 'Add-on Service Invoice') &&
+                 $invoice->items()->where('is_extra', false)->whereNotNull('order_service_id')->distinct('order_service_id')->count('order_service_id') === 1);
+            $defaultServiceId = $isServiceInvoice
+                ? $invoice->items()->where('is_extra', false)->whereNotNull('order_service_id')->value('order_service_id')
+                : null;
+
             // Reconcile items if provided
             if ($request->has('items')) {
                 $itemUuidsSent = collect($request->items)->pluck('uuid')->filter()->toArray();
@@ -712,10 +721,15 @@ class InvoiceController extends Controller
                     ];
 
                     if (!empty($itemData['uuid']) && $invoice->items()->where('uuid', $itemData['uuid'])->exists()) {
-                        // Update existing
+                        // Update existing (preserves existing is_extra and meta)
                         $invoice->items()->where('uuid', $itemData['uuid'])->update($itemPayload);
                     } else {
-                        // Create new
+                        // Newly added manual custom line item
+                        if (!$itemPayload['order_service_id'] && $defaultServiceId) {
+                            $itemPayload['order_service_id'] = $defaultServiceId;
+                        }
+                        $itemPayload['is_extra'] = true;
+                        $itemPayload['meta'] = ['type' => 'manual_custom'];
                         $invoice->items()->create($itemPayload);
                     }
                 }
@@ -724,8 +738,9 @@ class InvoiceController extends Controller
                 $invoice->refresh();
                 $invoice->recalculateTotals();
 
-                // Sync status based on new totals and paid amounts
+                // Sync consolidated/main invoice and order status so manual custom items roll up into the main invoice
                 if ($invoice->order) {
+                    Invoice::syncOrderInvoices($invoice->order);
                     Invoice::syncOrderStatus($invoice->order);
                 }
             }
@@ -808,6 +823,7 @@ class InvoiceController extends Controller
                               'code_discount',
                               'other_areas_fixed',
                               'other_areas_allowance',
+                              'manual_custom',
                           ]);
                     })
                     ->where('description', 'not like', 'Package Discount%')

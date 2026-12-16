@@ -384,27 +384,13 @@ class PropertyController extends Controller
             $data['agent_id'] = $agent->id;
             $data['organization_id'] = $agent->organization_id;
 
-            // Enforce business rule: One property per unique address + suite combination within the organization
-            $addressNorm = strtolower(trim($data['address'] ?? ''));
-            $suiteNorm = isset($data['suite']) && trim($data['suite']) !== '' ? strtolower(trim($data['suite'])) : null;
-            $cityNorm = isset($data['city']) && trim($data['city']) !== '' ? strtolower(trim($data['city'])) : null;
-
-            $existingQuery = Property::where('organization_id', $agent->organization_id)
-                ->whereRaw('LOWER(TRIM(address)) = ?', [$addressNorm]);
-
-            if ($suiteNorm !== null) {
-                $existingQuery->whereRaw('LOWER(TRIM(suite)) = ?', [$suiteNorm]);
-            } else {
-                $existingQuery->where(function ($q) {
-                    $q->whereNull('suite')->orWhereRaw("TRIM(suite) = ''");
-                });
-            }
-
-            if ($cityNorm !== null) {
-                $existingQuery->whereRaw('LOWER(TRIM(city)) = ?', [$cityNorm]);
-            }
-
-            $existingProperty = $existingQuery->first();
+            // Enforce business rule: One property per unique address + suite + city combination within the organization
+            $existingProperty = $this->findDuplicateProperty(
+                $agent->organization_id,
+                $data['address'] ?? null,
+                $data['suite'] ?? null,
+                $data['city'] ?? null
+            );
 
             if ($existingProperty) {
                 $existingProperty->update($data);
@@ -550,7 +536,19 @@ class PropertyController extends Controller
                 $data['agent_id'] = $agent->id;
             }
 
+            if ($duplicateResponse = $this->checkDuplicateOnUpdate($property, $data)) {
+                return $duplicateResponse;
+            }
+
             $property->update($data);
+
+            if (array_key_exists('address', $data) || array_key_exists('city', $data) || array_key_exists('province', $data)) {
+                $locationParts = array_filter([$property->city, $property->province], fn ($v) => filled($v));
+                $property->orders()->update([
+                    'property_address' => $property->address,
+                    'property_location' => implode(', ', $locationParts),
+                ]);
+            }
 
             return response()->json([
                 'status' => true,
@@ -705,18 +703,38 @@ class PropertyController extends Controller
             $data = $validator->validated();
             $data['tour_activated'] = $request->get('tour_activated', false);
             $data['animals_on_property'] = $request->get('animals_on_property', false);
+            $organizationId = app()->bound('current_organization_id')
+                ? app('current_organization_id')
+                : (auth()->user()?->organization_id ?? null);
+
             if (!empty($data['agent_id']) && $data['agent_id'] != "") {
                 $agent = Agent::where('uuid', $data['agent_id'])->firstOrFail();
                 $data['agent_id'] = $agent->id;
+                if ($agent->organization_id) {
+                    $data['organization_id'] = $agent->organization_id;
+                    $organizationId = $agent->organization_id;
+                }
             }
 
-            $property = Property::create($data);
+            $existingProperty = $this->findDuplicateProperty(
+                $organizationId,
+                $data['address'] ?? null,
+                $data['suite'] ?? null,
+                $data['city'] ?? null
+            );
+
+            if ($existingProperty) {
+                $existingProperty->update($data);
+                $property = $existingProperty->fresh();
+            } else {
+                $property = Property::create($data);
+            }
 
             return response()->json([
                 'status' => true,
-                'message' => 'property created successfully',
+                'message' => $existingProperty ? 'Property already exists and was updated successfully' : 'property created successfully',
                 'data' => $property
-            ], 201);
+            ], $existingProperty ? 200 : 201);
         } catch (\Exception $e) {
             Log::error('Error creating property: ' . $e->getMessage());
             return response()->json([
@@ -823,7 +841,19 @@ class PropertyController extends Controller
                 $data['agent_id'] = $agent->id;
             }
 
+            if ($duplicateResponse = $this->checkDuplicateOnUpdate($property, $data)) {
+                return $duplicateResponse;
+            }
+
             $property->update($data);
+
+            if (array_key_exists('address', $data) || array_key_exists('city', $data) || array_key_exists('province', $data)) {
+                $locationParts = array_filter([$property->city, $property->province], fn ($v) => filled($v));
+                $property->orders()->update([
+                    'property_address' => $property->address,
+                    'property_location' => implode(', ', $locationParts),
+                ]);
+            }
 
             return response()->json([
                 'status' => true,
@@ -843,5 +873,93 @@ class PropertyController extends Controller
                 'error' => config('app.env') === 'production' ? null : $e->getMessage()
             ], 500);
         }
+    }
+
+    private function normalizeAddressValue(?string $value): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+        $normalized = preg_replace('/\s+/', ' ', trim($value));
+        return ($normalized === '' || $normalized === null) ? null : strtolower($normalized);
+    }
+
+    private function findDuplicateProperty(
+        ?int $organizationId,
+        ?string $address,
+        ?string $suite,
+        ?string $city,
+        ?int $excludePropertyId = null
+    ): ?Property {
+        $addressNorm = $this->normalizeAddressValue($address);
+        if ($addressNorm === null) {
+            return null;
+        }
+
+        $suiteNorm = $this->normalizeAddressValue($suite);
+        $cityNorm = $this->normalizeAddressValue($city);
+
+        $query = Property::query();
+
+        if ($organizationId !== null) {
+            $query->where('organization_id', $organizationId);
+        } else {
+            $query->whereNull('organization_id');
+        }
+
+        if ($excludePropertyId !== null) {
+            $query->where('id', '!=', $excludePropertyId);
+        }
+
+        $query->whereRaw('LOWER(TRIM(address)) = ?', [$addressNorm]);
+
+        if ($suiteNorm !== null) {
+            $query->whereRaw('LOWER(TRIM(suite)) = ?', [$suiteNorm]);
+        } else {
+            $query->where(function ($q) {
+                $q->whereNull('suite')->orWhereRaw("TRIM(suite) = ''");
+            });
+        }
+
+        if ($cityNorm !== null) {
+            $query->whereRaw('LOWER(TRIM(city)) = ?', [$cityNorm]);
+        }
+
+        return $query->first();
+    }
+
+    private function checkDuplicateOnUpdate(Property $property, array $data): ?JsonResponse
+    {
+        if (
+            !array_key_exists('address', $data) &&
+            !array_key_exists('suite', $data) &&
+            !array_key_exists('city', $data)
+        ) {
+            return null;
+        }
+
+        $address = array_key_exists('address', $data) ? $data['address'] : $property->address;
+        $suite = array_key_exists('suite', $data) ? $data['suite'] : $property->suite;
+        $city = array_key_exists('city', $data) ? $data['city'] : $property->city;
+
+        $duplicate = $this->findDuplicateProperty(
+            $property->organization_id,
+            $address,
+            $suite,
+            $city,
+            $property->id
+        );
+
+        if (!$duplicate) {
+            return null;
+        }
+
+        return response()->json([
+            'status' => false,
+            'message' => 'A property with this address already exists.',
+            'errors' => [
+                'address' => ['A property with this address already exists.'],
+            ],
+        ], 422);
     }
 }
