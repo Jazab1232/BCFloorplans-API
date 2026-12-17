@@ -2064,6 +2064,13 @@ private function processSlots($order, array $incomingSlots): array
     // Index existing slots by UUID
     $existingSlots = $order->slots->keyBy('uuid');
     $processedUuids = [];
+    $isAdmin = auth()->user() instanceof \App\Models\User;
+    $existingServiceOverride = [];
+    foreach ($order->slots as $es) {
+        if ($es->schedule_override) {
+            $existingServiceOverride[$es->service_id] = true;
+        }
+    }
 
     // Pre-load slot services, vendors, and travel rate to minimize queries
     $incomingServiceUuids = array_filter(array_column($incomingSlots, 'service_id'));
@@ -2162,6 +2169,10 @@ private function processSlots($order, array $incomingSlots): array
             $existing = $existingSlots[$incoming['uuid']];
             $processedUuids[] = $incoming['uuid'];
 
+            $payload['schedule_override'] = $isAdmin
+                ? !empty($incoming['schedule_override'])
+                : (bool) $existing->schedule_override;
+
             // Check if meaningful fields changed
             $hasChanged = (
                 $existing->start_time != $payload['start_time'] ||
@@ -2170,7 +2181,8 @@ private function processSlots($order, array $incomingSlots): array
                 $existing->vendor_id != $payload['vendor_id'] ||
                 $existing->custom_duration != $payload['custom_duration'] ||
                 $existing->custom_end_time != $payload['custom_end_time'] ||
-                $existing->buffer_minutes != $payload['buffer_minutes']
+                $existing->buffer_minutes != $payload['buffer_minutes'] ||
+                (bool) $existing->schedule_override !== (bool) $payload['schedule_override']
             );
 
             if ($hasChanged) {
@@ -2238,6 +2250,10 @@ private function processSlots($order, array $incomingSlots): array
         }
         // NEW SLOT
         else {
+            $payload['schedule_override'] = $isAdmin
+                ? !empty($incoming['schedule_override'])
+                : !empty($existingServiceOverride[$serviceId]);
+
             $newSlot = $order->slots()->create(
                 array_merge($payload, ['uuid' => (string) Str::uuid()])
             );
@@ -4321,6 +4337,9 @@ private function createOrderNotification($order, array $changes)
             : collect();
 
         $normalizedByVendorDate = [];
+        $existingOrderSlots = (!$isAdmin && $excludeOrderId)
+            ? OrderSlot::with('vendor')->where('order_id', $excludeOrderId)->get()->keyBy('uuid')
+            : collect();
 
         foreach ($slots as $slot) {
             $date = $slot['date'] ?? null;
@@ -4349,12 +4368,27 @@ private function createOrderNotification($order, array $changes)
                 ], 422);
             }
 
+            $slotOverride = $isAdmin && !empty($slot['schedule_override']);
+            if (!$isAdmin && !empty($slot['uuid'])) {
+                $existingSlot = $existingOrderSlots->get($slot['uuid']);
+                if (
+                    $existingSlot &&
+                    $existingSlot->schedule_override &&
+                    $existingSlot->date === $date &&
+                    Carbon::parse($existingSlot->start_time)->format('H:i:s') === $startDt->format('H:i:s') &&
+                    Carbon::parse($existingSlot->end_time)->format('H:i:s') === $endDt->format('H:i:s') &&
+                    ($existingSlot->vendor?->uuid === $vendorUuid || (string)$existingSlot->vendor_id === (string)$vendorUuid)
+                ) {
+                    $slotOverride = true;
+                }
+            }
+
             $normalizedByVendorDate[$vendorUuid][$date][] = [
                 'start' => $startDt,
                 'end' => $endDt,
                 'uuid' => $slot['uuid'] ?? null,
                 'service_id' => $slot['service_id'] ?? null,
-                'override' => $isAdmin && !empty($slot['schedule_override']),
+                'override' => $slotOverride,
             ];
         }
 
