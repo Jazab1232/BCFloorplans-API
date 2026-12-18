@@ -198,6 +198,7 @@ Route::group(["middleware" => ["auth.any:api,agent-api,subaccount-api,vendor-api
     Route::prefix('notifications')->group(function () {
         Route::get('/', [NotificationController::class, 'index']); // user’s notifications
         Route::post('/', [NotificationController::class, 'store']); // manually create
+        Route::match(['put', 'post', 'patch'], '/mark-all-read', [NotificationController::class, 'markAllAsRead']);
         Route::put('/read/{uuid}', [NotificationController::class, 'markAsRead']);
     });
 

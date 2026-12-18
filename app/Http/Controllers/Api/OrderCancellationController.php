@@ -277,34 +277,8 @@ class OrderCancellationController extends Controller
                         }
                     }
 
-                    $province = $order->agent->headquarter_province ?? $order->property->province ?? 'ON';
-                    $taxInfo = (new InvoiceController)->getCanadaTaxRate($province);
-                    
-                    $taxAmount = round($cancellationFee * ($taxInfo['rate'] / 100), 2);
-                    $feeInvoice = Invoice::create([
-                        'organization_id' => $order->organization_id,
-                        'order_id' => $order->id,
-                        'agent_id' => $order->agent_id,
-                        'status' => 'issued',
-                        'subtotal' => $cancellationFee,
-                        'tax_rate' => $taxInfo['rate'],
-                        'tax_amount' => $taxAmount,
-                        'tax_details' => [$taxInfo['name'] => ['rate' => $taxInfo['rate'], 'amount' => $taxAmount]],
-                        'total' => $cancellationFee + $taxAmount,
-                        'paid_amount' => 0.0,
-                        'currency' => 'cad',
-                        'issued_at' => now(),
-                        'notes' => "Late Cancellation Fee - Order #{$order->id}",
-                        'agent_type' => 'primary',
-                    ]);
-
-                    $feeInvoice->items()->create([
-                        'order_service_id' => null,
-                        'description' => "Late Cancellation Fee (25% of subtotal)",
-                        'quantity' => 1,
-                        'unit_price' => $cancellationFee,
-                        'amount' => $cancellationFee
-                    ]);
+                    $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
+                    $this->createLateFeeInvoice($order, $cancellationFee, $feePercentage);
                 } else {
                     $refundAmount = round($netPaid - $cancellationFee, 2);
 
@@ -484,34 +458,8 @@ class OrderCancellationController extends Controller
                         }
 
                         // Create new late fee invoice
-                        $province = $order->agent->headquarter_province ?? $order->property->province ?? 'ON';
-                        $taxInfo = (new InvoiceController)->getCanadaTaxRate($province);
-                        $taxAmount = round($cancellationFee * ($taxInfo['rate'] / 100), 2);
-
-                        $feeInvoice = Invoice::create([
-                            'organization_id' => $order->organization_id,
-                            'order_id' => $order->id,
-                            'agent_id' => $order->agent_id,
-                            'status' => 'issued',
-                            'subtotal' => $cancellationFee,
-                            'tax_rate' => $taxInfo['rate'],
-                            'tax_amount' => $taxAmount,
-                            'tax_details' => [$taxInfo['name'] => ['rate' => $taxInfo['rate'], 'amount' => $taxAmount]],
-                            'total' => $cancellationFee + $taxAmount,
-                            'paid_amount' => 0.0,
-                            'currency' => 'cad',
-                            'issued_at' => now(),
-                            'notes' => "Late Cancellation Fee - Service #{$orderService->service_id} (Order #{$order->id})",
-                            'agent_type' => 'primary',
-                        ]);
-
-                        $feeInvoice->items()->create([
-                            'order_service_id' => null,
-                            'description' => "Late Cancellation Fee (25% of service subtotal)",
-                            'quantity' => 1,
-                            'unit_price' => $cancellationFee,
-                            'amount' => $cancellationFee
-                        ]);
+                        $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
+                        $this->createLateFeeInvoice($order, $cancellationFee, $feePercentage, $orderService);
                     } else {
                         // Proportional refund on paid invoice
                         $refundAmount = round($netPaid - $cancellationFee, 2);
@@ -519,6 +467,15 @@ class OrderCancellationController extends Controller
                             $this->processRefund($serviceInvoice, $refundAmount, "Proportional refund on late service cancel - Order #{$order->id}");
                         }
                     }
+                }
+            } elseif (!$isFree && $cancellationFee > 0.0) {
+                $orderNetPaid = round((float) Invoice::where('order_id', $order->id)
+                    ->where('status', '!=', 'void')
+                    ->selectRaw('COALESCE(SUM(paid_amount - refunded_amount), 0) as net_paid')
+                    ->value('net_paid'), 2);
+                if ($orderNetPaid <= 0.0) {
+                    $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
+                    $this->createLateFeeInvoice($order, $cancellationFee, $feePercentage, $orderService);
                 }
             }
 
@@ -717,6 +674,54 @@ class OrderCancellationController extends Controller
         }
 
         return [$canCancel, $isFree, $cancellationFee, $bookingTime, $deadline, $timezone];
+    }
+
+    /**
+     * Create an issued Late Cancellation Fee invoice for an order or single service.
+     */
+    protected function createLateFeeInvoice(Order $order, float $cancellationFee, float $feePercentage, ?OrderService $orderService = null): Invoice
+    {
+        $province = $order->agent->headquarter_province ?? $order->property->province ?? 'ON';
+        $taxInfo = (new InvoiceController)->getCanadaTaxRate($province);
+        $taxAmount = round($cancellationFee * ($taxInfo['rate'] / 100), 2);
+
+        $notes = $orderService
+            ? "Late Cancellation Fee - Service #{$orderService->service_id} (Order #{$order->id})"
+            : "Late Cancellation Fee - Order #{$order->id}";
+
+        $feeInvoice = Invoice::create([
+            'organization_id' => $order->organization_id,
+            'order_id' => $order->id,
+            'agent_id' => $order->agent_id,
+            'status' => 'issued',
+            'subtotal' => $cancellationFee,
+            'tax_rate' => $taxInfo['rate'],
+            'tax_amount' => $taxAmount,
+            'tax_details' => [$taxInfo['name'] => ['rate' => $taxInfo['rate'], 'amount' => $taxAmount]],
+            'total' => $cancellationFee + $taxAmount,
+            'paid_amount' => 0.0,
+            'currency' => 'cad',
+            'issued_at' => now(),
+            'notes' => $notes,
+            'agent_type' => 'primary',
+        ]);
+
+        $serviceName = $orderService?->service?->name;
+        $description = $orderService
+            ? ($serviceName
+                ? "Late Cancellation Fee - {$serviceName} ({$feePercentage}% of service subtotal)"
+                : "Late Cancellation Fee ({$feePercentage}% of service subtotal)")
+            : "Late Cancellation Fee ({$feePercentage}% of subtotal)";
+
+        $feeInvoice->items()->create([
+            'order_service_id' => $orderService?->id,
+            'description' => $description,
+            'quantity' => 1,
+            'unit_price' => $cancellationFee,
+            'amount' => $cancellationFee,
+        ]);
+
+        return $feeInvoice;
     }
 
     /**

@@ -17,6 +17,8 @@ use Illuminate\Support\Facades\Log;
 use Stripe\StripeClient;
 use Illuminate\Support\Str;
 use App\Models\Role;
+use App\Models\Notification;
+use App\Models\Vendor;
 use Carbon\Carbon;
 use App\Services\InvoicePdfService;
 
@@ -669,6 +671,19 @@ class InvoiceController extends Controller
                 ], 422);
             }
 
+            $oldTotal = (float)$invoice->total;
+
+            // Determine split multiplier so base service price edits map accurately back to order_services.amount
+            $multiplier = 1.0;
+            if (!empty($invoice->split_details['splits'])) {
+                foreach ($invoice->split_details['splits'] as $split) {
+                    if ($split['agent_id'] == $invoice->agent_id) {
+                        $multiplier = (float)$split['percentage'] / 100;
+                        break;
+                    }
+                }
+            }
+
             // Update scalar fields
             if ($request->has('due_date')) $invoice->due_date = $request->due_date ? Carbon::parse($request->due_date) : null;
             if ($request->has('notes')) $invoice->notes = $request->notes;
@@ -687,6 +702,9 @@ class InvoiceController extends Controller
             $defaultServiceId = $isServiceInvoice
                 ? $invoice->items()->where('is_extra', false)->whereNotNull('order_service_id')->value('order_service_id')
                 : null;
+
+            $servicePriceDiffs = [];
+            $oldOrderAmount = $invoice->order ? (float) $invoice->order->amount : null;
 
             // Reconcile items if provided
             if ($request->has('items')) {
@@ -720,9 +738,38 @@ class InvoiceController extends Controller
                         'order_service_id' => $osId,
                     ];
 
-                    if (!empty($itemData['uuid']) && $invoice->items()->where('uuid', $itemData['uuid'])->exists()) {
+                    $existingItem = !empty($itemData['uuid'])
+                        ? $invoice->items()->where('uuid', $itemData['uuid'])->first()
+                        : null;
+
+                    if ($existingItem) {
                         // Update existing (preserves existing is_extra and meta)
-                        $invoice->items()->where('uuid', $itemData['uuid'])->update($itemPayload);
+                        $existingItem->update($itemPayload);
+
+                        // If an unpaid base service line item's price was edited, update order_services.amount
+                        // so syncOrderInvoices() preserves the new price on both the service invoice and main invoice.
+                        if (!$existingItem->is_extra && $existingItem->order_service_id) {
+                            $orderSvc = OrderService::with('service')->find($existingItem->order_service_id);
+                            if ($orderSvc && $orderSvc->payment_status !== 'PAID') {
+                                $newBaseAmount = $multiplier > 0 ? round($amount / $multiplier, 2) : $amount;
+                                if ((float)$orderSvc->amount !== $newBaseAmount) {
+                                    $oldBaseAmount = (float) $orderSvc->amount;
+                                    $svcName = $orderSvc->service?->name ?? $existingItem->description ?? 'Service';
+                                    $servicePriceDiffs['modified_' . $orderSvc->uuid] = [
+                                        'before' => [
+                                            'service_name' => $svcName,
+                                            'amount' => $oldBaseAmount,
+                                        ],
+                                        'after' => [
+                                            'service_name' => $svcName,
+                                            'amount' => $newBaseAmount,
+                                        ],
+                                        'changed_fields' => ['amount'],
+                                    ];
+                                    $orderSvc->update(['amount' => $newBaseAmount]);
+                                }
+                            }
+                        }
                     } else {
                         // Newly added manual custom line item
                         if (!$itemPayload['order_service_id'] && $defaultServiceId) {
@@ -746,6 +793,100 @@ class InvoiceController extends Controller
             }
 
             DB::commit();
+
+            // Notify Admin and Agent when service prices on the order were updated via Invoice edit
+            if (!empty($servicePriceDiffs) && $invoice->order) {
+                try {
+                    $freshOrder = $invoice->order->fresh(['services', 'slots', 'agent', 'property']);
+                    $actor = Auth::user();
+                    $actorName = $actor
+                        ? (trim(($actor->first_name ?? '') . ' ' . ($actor->last_name ?? '')) ?: ($actor->email ?? 'Admin'))
+                        : 'System';
+                    $actorRoleLabel = $actor instanceof Vendor ? "Vendor {$actorName}" : $actorName;
+
+                    $orderDiff = [
+                        'services' => $servicePriceDiffs,
+                        'price_change_reason' => "{$actorRoleLabel} edited the invoice price",
+                    ];
+                    $newOrderAmount = (float) ($freshOrder->amount ?? 0);
+                    if ($oldOrderAmount !== null && abs($oldOrderAmount - $newOrderAmount) >= 0.01) {
+                        $orderDiff['amount'] = [
+                            'before' => $oldOrderAmount,
+                            'after' => $newOrderAmount,
+                        ];
+                    }
+                    \App\Services\NotificationService::notifyModelChange($freshOrder, 'update', $orderDiff);
+                } catch (\Throwable $notifErr) {
+                    Log::warning('Failed to create order service price update notifications: ' . $notifErr->getMessage());
+                }
+            }
+
+            // Notify Admin and Agent when a Vendor modifies an invoice
+            $actor = Auth::user();
+            if ($actor instanceof Vendor) {
+                try {
+                    $invoice->refresh()->loadMissing(['order.property', 'order.agent', 'agent']);
+                    $newTotal = (float)$invoice->total;
+                    if ($request->has('items') || abs($newTotal - $oldTotal) > 0.001) {
+                        $vendorName = trim(($actor->first_name ?? '') . ' ' . ($actor->last_name ?? '')) ?: ($actor->email ?? 'Vendor');
+                        $propertyAddress = $invoice->order?->property?->address ?? 'Order';
+                        $invNum = $invoice->invoice_number ?: $invoice->id;
+                        $notifDesc = "Vendor {$vendorName} updated Invoice #{$invNum} for {$propertyAddress} (Total: $" . number_format($oldTotal, 2) . " → $" . number_format($newTotal, 2) . ")";
+                        $metaData = [
+                            'order_id'       => $invoice->order?->id,
+                            'order_uuid'     => $invoice->order?->uuid,
+                            'invoice_uuid'   => $invoice->uuid,
+                            'invoice_number' => $invNum,
+                            'vendor_uuid'    => $actor->uuid,
+                            'old_total'      => $oldTotal,
+                            'new_total'      => $newTotal,
+                        ];
+                        $diffData = [
+                            'old_total' => $oldTotal,
+                            'new_total' => $newTotal,
+                        ];
+
+                        // 1. Admin notification
+                        Notification::create([
+                            'uuid'            => (string) Str::uuid(),
+                            'organization_id' => $invoice->organization_id,
+                            'source'          => 'Invoice',
+                            'source_id'       => $invoice->uuid,
+                            'type'            => 'invoice_updated_by_vendor',
+                            'description'     => $notifDesc,
+                            'diff_data'       => $diffData,
+                            'meta_data'       => $metaData,
+                            'agent_uuid'      => null,
+                            'vendor_uuids'    => [$actor->uuid],
+                            'user_uuid'       => null,
+                            'role'            => 'admin',
+                            'created_by_name' => $vendorName,
+                        ]);
+
+                        // 2. Agent notification
+                        $agentUuid = $invoice->agent?->uuid ?? $invoice->order?->agent?->uuid;
+                        if ($agentUuid) {
+                            Notification::create([
+                                'uuid'            => (string) Str::uuid(),
+                                'organization_id' => $invoice->organization_id,
+                                'source'          => 'Invoice',
+                                'source_id'       => $invoice->uuid,
+                                'type'            => 'invoice_updated_by_vendor',
+                                'description'     => $notifDesc,
+                                'diff_data'       => $diffData,
+                                'meta_data'       => $metaData,
+                                'agent_uuid'      => $agentUuid,
+                                'vendor_uuids'    => [$actor->uuid],
+                                'user_uuid'       => null,
+                                'role'            => 'agent',
+                                'created_by_name' => $vendorName,
+                            ]);
+                        }
+                    }
+                } catch (\Throwable $notifErr) {
+                    Log::warning('Failed to create vendor invoice update notifications: ' . $notifErr->getMessage());
+                }
+            }
 
             return response()->json([
                 'success' => true,

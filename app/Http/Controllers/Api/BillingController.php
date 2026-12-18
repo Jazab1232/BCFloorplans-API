@@ -129,37 +129,49 @@ class BillingController extends Controller
                 $orderInvoices = $rawInvoices;
             }
 
-            // Find primary / consolidated invoice
-            $primaryInvoice = $orderInvoices->first(function ($inv) {
+            // Separate Late Cancellation Fee invoices from regular order/service invoices
+            $lateFeeInvoices = $orderInvoices->filter(function ($inv) {
+                return !empty($inv->notes) && stripos($inv->notes, 'late cancellation fee') !== false;
+            });
+            $regularInvoices = $orderInvoices->filter(function ($inv) {
+                return empty($inv->notes) || stripos($inv->notes, 'late cancellation fee') === false;
+            });
+
+            $lateFeeSubtotal = (float) $lateFeeInvoices->sum('subtotal');
+            $lateFeeTax = (float) $lateFeeInvoices->sum('tax_amount');
+            $lateFeeTotal = (float) $lateFeeInvoices->sum('total');
+
+            // Find primary / consolidated invoice (never treat a Late Cancellation Fee invoice as primary)
+            $primaryInvoice = $regularInvoices->first(function ($inv) {
                 return !empty($inv->notes) && (stripos($inv->notes, 'consolidated') !== false || stripos($inv->notes, 'add-on service invoice') !== false);
-            }) ?? $orderInvoices->first(function ($inv) {
+            }) ?? $regularInvoices->first(function ($inv) {
                 return $inv->agent_type === 'primary' && empty($inv->split_details) && (empty($inv->notes) || stripos($inv->notes, 'service invoice') === false);
-            }) ?? $orderInvoices->first();
+            }) ?? $regularInvoices->first();
 
             $taxRate = $primaryInvoice && (float)$primaryInvoice->tax_rate > 0
                 ? (float)$primaryInvoice->tax_rate
                 : ($orderInvoices->isNotEmpty() ? (float)$orderInvoices->first()->tax_rate : 13.0);
 
             if ($primaryInvoice && (float)$primaryInvoice->subtotal > 0 && (float)$primaryInvoice->total > 0) {
-                $totalAmount = (float)$primaryInvoice->subtotal;
-                $grandTotal = (float)$primaryInvoice->total;
-                $taxAmount = (float)$primaryInvoice->tax_amount;
-            } elseif ($orderInvoices->isNotEmpty()) {
-                $serviceInvoices = $orderInvoices->filter(fn($inv) => !empty($inv->notes) && stripos($inv->notes, 'service invoice') !== false);
+                $totalAmount = (float)$primaryInvoice->subtotal + $lateFeeSubtotal;
+                $grandTotal = (float)$primaryInvoice->total + $lateFeeTotal;
+                $taxAmount = (float)$primaryInvoice->tax_amount + $lateFeeTax;
+            } elseif ($regularInvoices->isNotEmpty()) {
+                $serviceInvoices = $regularInvoices->filter(fn($inv) => !empty($inv->notes) && stripos($inv->notes, 'service invoice') !== false);
                 if ($serviceInvoices->isNotEmpty()) {
-                    $totalAmount = (float)$serviceInvoices->sum('subtotal');
-                    $grandTotal = (float)$serviceInvoices->sum('total');
-                    $taxAmount = (float)$serviceInvoices->sum('tax_amount');
+                    $totalAmount = (float)$serviceInvoices->sum('subtotal') + $lateFeeSubtotal;
+                    $grandTotal = (float)$serviceInvoices->sum('total') + $lateFeeTotal;
+                    $taxAmount = (float)$serviceInvoices->sum('tax_amount') + $lateFeeTax;
                 } else {
-                    $orderSubtotal = (float)($order->amount ?? $order->services->sum('amount'));
-                    $totalAmount = (float)($orderSubtotal * $coAgentMultiplier);
-                    $taxAmount = round($totalAmount * ($taxRate / 100), 2);
+                    $activeSubtotal = (float)$order->services->filter(fn($s) => strtolower($s->status ?? 'active') !== 'cancelled')->sum('amount');
+                    $totalAmount = (float)($activeSubtotal * $coAgentMultiplier) + $lateFeeSubtotal;
+                    $taxAmount = round(($activeSubtotal * $coAgentMultiplier) * ($taxRate / 100), 2) + $lateFeeTax;
                     $grandTotal = round($totalAmount + $taxAmount, 2);
                 }
             } else {
-                $orderSubtotal = (float)($order->amount ?? $order->services->sum('amount'));
-                $totalAmount = (float)($orderSubtotal * $coAgentMultiplier);
-                $taxAmount = round($totalAmount * ($taxRate / 100), 2);
+                $activeSubtotal = (float)$order->services->filter(fn($s) => strtolower($s->status ?? 'active') !== 'cancelled')->sum('amount');
+                $totalAmount = (float)($activeSubtotal * $coAgentMultiplier) + $lateFeeSubtotal;
+                $taxAmount = round(($activeSubtotal * $coAgentMultiplier) * ($taxRate / 100), 2) + $lateFeeTax;
                 $grandTotal = round($totalAmount + $taxAmount, 2);
             }
             

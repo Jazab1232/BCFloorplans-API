@@ -582,6 +582,123 @@ class StripeAgentWebhookController extends Controller
 
             $invoiceNumber = $invoiceRecord ? ($invoiceRecord->invoice_number ?? ('INV-' . $invoiceRecord->id)) : ($payment->invoice_id ? ('INV-' . $payment->invoice_id) : null);
 
+            // Compute tax-inclusive order financial summary from the order's active invoice(s)
+            $nonVoidInvoices = \App\Models\Invoice::where('order_id', $order->id)
+                ->whereNotIn('status', ['void', 'refunded'])
+                ->get();
+
+            $consolidatedInvoices = $nonVoidInvoices->filter(function ($inv) {
+                return !str_starts_with($inv->notes ?? '', 'Service Invoice:');
+            });
+
+            $orderSubtotal = round((float) ($order->amount ?? 0), 2);
+            $orderTax = 0.0;
+            $orderTotal = 0.0;
+
+            if ($consolidatedInvoices->isNotEmpty()) {
+                $orderTotal = round((float) $consolidatedInvoices->sum('total'), 2);
+                $orderTax = round((float) $consolidatedInvoices->sum('tax_amount'), 2);
+                $invSub = round((float) $consolidatedInvoices->sum('subtotal'), 2);
+                if ($invSub > 0) {
+                    $orderSubtotal = $invSub;
+                }
+            } elseif ($nonVoidInvoices->isNotEmpty()) {
+                $orderTotal = round((float) $nonVoidInvoices->sum('total'), 2);
+                $orderTax = round((float) $nonVoidInvoices->sum('tax_amount'), 2);
+                $invSub = round((float) $nonVoidInvoices->sum('subtotal'), 2);
+                if ($invSub > 0) {
+                    $orderSubtotal = $invSub;
+                }
+            } elseif ($invoiceRecord) {
+                $orderTotal = round((float) ($invoiceRecord->total ?? 0), 2);
+                $orderTax = round((float) ($invoiceRecord->tax_amount ?? 0), 2);
+            }
+
+            if ($orderTotal <= 0) {
+                $orderTotal = $orderSubtotal > 0
+                    ? $orderSubtotal
+                    : round((float) ($order->services ? $order->services->sum('amount') : 0), 2);
+            }
+
+            $paidNow = round((float) ($payment->amount ?? 0), 2);
+            $totalPaidToDate = round((float) \App\Models\AgentPayment::where('order_id', $order->id)
+                ->where('status', 'succeeded')
+                ->sum('amount'), 2);
+            if ($totalPaidToDate < $paidNow) {
+                $totalPaidToDate = $paidNow;
+            }
+            $remainingBalance = max(0, round($orderTotal - $totalPaidToDate, 2));
+            $paymentSummary = [
+                'subtotal' => $orderSubtotal,
+                'tax_amount' => $orderTax,
+                'order_total' => $orderTotal,
+                'paid_this_transaction' => $paidNow,
+                'total_paid_to_date' => $totalPaidToDate,
+                'remaining_balance' => $remainingBalance,
+                'payment_status_label' => $remainingBalance <= 0.009 ? 'Paid in Full' : 'Partial Payment',
+                'currency' => strtoupper($payment->currency ?? 'CAD'),
+            ];
+
+            // Annotate each service with whether it was paid in this transaction, previously paid, or unpaid
+            $paidNowOrderServiceIds = [];
+            if ($payment->order_service_id) {
+                $paidNowOrderServiceIds[] = (int) $payment->order_service_id;
+            } elseif ($invoiceRecord && $invoiceRecord->items->isNotEmpty()) {
+                foreach ($invoiceRecord->items as $item) {
+                    if ($item->order_service_id) {
+                        $paidNowOrderServiceIds[] = (int) $item->order_service_id;
+                    }
+                }
+            }
+            $isFullOrderPayment = !$isPartial && empty($paidNowOrderServiceIds);
+
+            $previouslyPaidServiceIds = \App\Models\AgentPayment::where('order_id', $order->id)
+                ->where('status', 'succeeded')
+                ->where('id', '!=', $payment->id)
+                ->whereNotNull('order_service_id')
+                ->pluck('order_service_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+
+            $annotatedServices = [];
+            if ($order->services && $order->services->isNotEmpty()) {
+                $order->services->loadMissing('option');
+                foreach ($order->services as $os) {
+                    $sName = $os->service->name ?? 'Service';
+                    $amt = (float) ($os->amount ?? 0);
+                    $isDiscount = $amt < 0 || stripos($sName, 'coupon') !== false || stripos($sName, 'discount') !== false;
+                    $paidNowFlag = $isFullOrderPayment || in_array((int) $os->id, $paidNowOrderServiceIds, true);
+                    $prevPaidFlag = !$paidNowFlag && ($remainingBalance <= 0.009 || in_array((int) $os->id, $previouslyPaidServiceIds, true) || ($os->payment_status ?? '') === 'PAID');
+
+                    $servicePayStatus = $isDiscount
+                        ? 'discount'
+                        : ($paidNowFlag ? 'paid_now' : ($prevPaidFlag ? 'previously_paid' : 'unpaid'));
+
+                    $annotatedServices[] = [
+                        'uuid' => $os->uuid,
+                        'service_id' => $os->service_id,
+                        'service_name' => $sName,
+                        'option_title' => $os->option->title ?? null,
+                        'amount' => number_format($amt, 2, '.', ''),
+                        'is_paid_in_this_payment' => $paidNowFlag && !$isDiscount,
+                        'service_payment_status' => $servicePayStatus,
+                        'is_discount' => $isDiscount,
+                    ];
+                }
+            } else {
+                foreach ($serviceDetails as $sd) {
+                    $amt = (float) ($sd['amount'] ?? 0);
+                    $sName = $sd['service_name'] ?? 'Service';
+                    $isDiscount = $amt < 0 || stripos($sName, 'coupon') !== false || stripos($sName, 'discount') !== false;
+                    $annotatedServices[] = array_merge($sd, [
+                        'is_paid_in_this_payment' => !$isDiscount,
+                        'service_payment_status' => $isDiscount ? 'discount' : 'paid_now',
+                        'is_discount' => $isDiscount,
+                    ]);
+                }
+            }
+            $serviceDetails = $annotatedServices;
+
             $paidByAdmin = !empty($paymentMeta['paid_by_admin']);
             if (!$paidByAdmin && !empty($creatorName) && $creatorName !== 'System') {
                 if (strtolower(trim($creatorName)) !== strtolower(trim($agentName))) {
@@ -650,6 +767,7 @@ class StripeAgentWebhookController extends Controller
                         'agent_payment_uuid' => $payment->uuid,
                         'property_address' => $propertyAddress,
                         'service_details' => $serviceDetails,
+                        'payment_summary' => $paymentSummary,
                         'payment_scope' => $paymentScope,
                         'service_name' => $serviceName,
                         'invoice_id' => $invoiceRecord?->id ?? $payment->invoice_id,

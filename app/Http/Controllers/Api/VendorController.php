@@ -273,7 +273,7 @@ class VendorController extends Controller
             'work_hours.repeat_weekly' => 'sometimes|string',
             'work_hours.break_start' => 'nullable|date_format:H:i',
             'work_hours.break_end' => 'nullable|date_format:H:i|after:work_hours.break_start',
-            'work_hours.commute_minutes' => 'sometimes|integer|min:0',
+            'work_hours.commute_minutes' => 'nullable|integer|min:0',
             'work_hours.timezone' => 'required|timezone',
 
 
@@ -283,6 +283,8 @@ class VendorController extends Controller
             'settings.enable_service_area' => 'sometimes|boolean',
             'settings.force_service_area' => 'sometimes|boolean',
             'settings.next_booking_slot_only' => 'sometimes|boolean',
+            'settings.restrict_home_commute' => 'sometimes|boolean',
+            'settings.home_commute_minutes' => 'nullable|integer|min:0',
             'settings.tax_enabled' => 'sometimes|boolean',
             'settings.tax_rate' => 'sometimes|numeric|min:0|max:100',
             'settings.tax_number' => 'nullable|string|max:255',
@@ -365,6 +367,30 @@ class VendorController extends Controller
 
         ]);
 
+
+        $storeOrgId = $request->input('organization_id')
+            ?? (app()->bound('current_organization_id') ? app('current_organization_id') : null)
+            ?? Organization::where('uuid', 'fbd6e3a5-4b2c-4de1-ab73-e677b54c4b8a')->value('id');
+        $orgCommuteSettings = $this->resolveOrgCommuteSettings($storeOrgId ? (int) $storeOrgId : null);
+        $orgMaxCommute = $orgCommuteSettings['max_commute_minutes'];
+        $orgRestrictHomeCommute = $orgCommuteSettings['restrict_home_commute'];
+        $requestedCommute = $request->input('work_hours.commute_minutes');
+        if ($orgMaxCommute !== null && $requestedCommute !== null && $requestedCommute !== '' && (int) $requestedCommute > $orgMaxCommute) {
+            $validator->after(function ($v) use ($orgMaxCommute) {
+                $v->errors()->add('work_hours.commute_minutes', "Commute time cannot exceed the organization maximum of {$orgMaxCommute} minutes.");
+            });
+        }
+        $requestedHomeCommute = $request->input('settings.home_commute_minutes');
+        if ($orgMaxCommute !== null && $requestedHomeCommute !== null && $requestedHomeCommute !== '' && (int) $requestedHomeCommute > $orgMaxCommute) {
+            $validator->after(function ($v) use ($orgMaxCommute) {
+                $v->errors()->add('settings.home_commute_minutes', "Home commute time cannot exceed the organization maximum of {$orgMaxCommute} minutes.");
+            });
+        }
+        if (!$orgRestrictHomeCommute && filter_var($request->input('settings.restrict_home_commute'), FILTER_VALIDATE_BOOLEAN)) {
+            $validator->after(function ($v) {
+                $v->errors()->add('settings.restrict_home_commute', 'Home commute restriction is disabled by the organization.');
+            });
+        }
 
         if ($validator->fails()) {
             Log::warning("Validation failed", ['errors' => $validator->errors()]);
@@ -499,7 +525,7 @@ class VendorController extends Controller
                 'repeat_weekly' => $data['work_hours']['repeat_weekly'] ?? "",
                 'break_start' => $data['work_hours']['break_start'] ?? null,
                 'break_end' => $data['work_hours']['break_end'] ?? null,
-                'commute_minutes' => $data['work_hours']['commute_minutes'] ?? 30,
+                'commute_minutes' => $data['work_hours']['commute_minutes'] ?? null,
                 'timezone' => $data['work_hours']['timezone'],
             ]);
             Log::info("Work hours created");
@@ -517,6 +543,8 @@ class VendorController extends Controller
                 'enable_service_area' => $data['settings']['enable_service_area'] ?? true,
                 'force_service_area' => $data['settings']['force_service_area'] ?? true,
                 'next_booking_slot_only' => $data['settings']['next_booking_slot_only'] ?? false,
+                'restrict_home_commute' => $data['settings']['restrict_home_commute'] ?? false,
+                'home_commute_minutes' => $data['settings']['home_commute_minutes'] ?? ($orgMaxCommute !== null ? min(60, $orgMaxCommute) : 60),
                 'tax_enabled' => $data['settings']['tax_enabled'] ?? false,
                 'tax_rate' => $data['settings']['tax_rate'] ?? 0.00,
                 'tax_number' => $data['settings']['tax_number'] ?? null,
@@ -802,7 +830,7 @@ class VendorController extends Controller
             'work_hours.repeat_weekly' => 'sometimes|string',
             'work_hours.break_start' => 'nullable|date_format:H:i',
             'work_hours.break_end' => 'nullable|date_format:H:i|after:work_hours.break_start',
-            'work_hours.commute_minutes' => 'sometimes|integer|min:0',
+            'work_hours.commute_minutes' => 'nullable|integer|min:0',
             'work_hours.timezone' => 'sometimes|timezone',
 
             // Settings
@@ -812,6 +840,8 @@ class VendorController extends Controller
             'settings.enable_service_area' => 'sometimes|boolean',
             'settings.force_service_area' => 'sometimes|boolean',
             'settings.next_booking_slot_only' => 'sometimes|boolean',
+            'settings.restrict_home_commute' => 'sometimes|boolean',
+            'settings.home_commute_minutes' => 'nullable|integer|min:0',
             'settings.tax_enabled' => 'sometimes|boolean',
             'settings.tax_rate' => 'sometimes|numeric|min:0|max:100',
             'settings.tax_number' => 'nullable|string|max:255',
@@ -908,6 +938,30 @@ class VendorController extends Controller
             'services.*.uuid.exists' => 'Some service UUIDs do not exist.',
             'services.*.service_id.exists' => 'The selected service does not exist.',
         ]);
+
+        $updateOrgId = $request->input('organization_id')
+            ?? Vendor::where('uuid', $uuid)->value('organization_id')
+            ?? (app()->bound('current_organization_id') ? app('current_organization_id') : null);
+        $orgCommuteSettings = $this->resolveOrgCommuteSettings($updateOrgId ? (int) $updateOrgId : null);
+        $orgMaxCommute = $orgCommuteSettings['max_commute_minutes'];
+        $orgRestrictHomeCommute = $orgCommuteSettings['restrict_home_commute'];
+        $requestedCommute = $request->input('work_hours.commute_minutes');
+        if ($orgMaxCommute !== null && $requestedCommute !== null && $requestedCommute !== '' && (int) $requestedCommute > $orgMaxCommute) {
+            $validator->after(function ($v) use ($orgMaxCommute) {
+                $v->errors()->add('work_hours.commute_minutes', "Commute time cannot exceed the organization maximum of {$orgMaxCommute} minutes.");
+            });
+        }
+        $requestedHomeCommute = $request->input('settings.home_commute_minutes');
+        if ($orgMaxCommute !== null && $requestedHomeCommute !== null && $requestedHomeCommute !== '' && (int) $requestedHomeCommute > $orgMaxCommute) {
+            $validator->after(function ($v) use ($orgMaxCommute) {
+                $v->errors()->add('settings.home_commute_minutes', "Home commute time cannot exceed the organization maximum of {$orgMaxCommute} minutes.");
+            });
+        }
+        if (!$orgRestrictHomeCommute && filter_var($request->input('settings.restrict_home_commute'), FILTER_VALIDATE_BOOLEAN)) {
+            $validator->after(function ($v) {
+                $v->errors()->add('settings.restrict_home_commute', 'Home commute restriction is disabled by the organization.');
+            });
+        }
 
         if ($validator->fails()) {
             return response()->json([
@@ -1059,7 +1113,9 @@ class VendorController extends Controller
                 $workHours->repeat_weekly = $data['work_hours']['repeat_weekly'] ?? $workHours->repeat_weekly;
                 $workHours->break_start = $data['work_hours']['break_start'] ?? $workHours->break_start;
                 $workHours->break_end = $data['work_hours']['break_end'] ?? $workHours->break_end;
-                $workHours->commute_minutes = $data['work_hours']['commute_minutes'] ?? $workHours->commute_minutes;
+                if (array_key_exists('commute_minutes', $data['work_hours'])) {
+                    $workHours->commute_minutes = $data['work_hours']['commute_minutes'];
+                }
                 $workHours->timezone = $data['work_hours']['timezone'] ?? $workHours->timezone;
                 $workHours->save();
             }
@@ -1075,6 +1131,10 @@ class VendorController extends Controller
                 $settings->enable_service_area = $data['settings']['enable_service_area'] ?? $settings->enable_service_area;
                 $settings->force_service_area = $data['settings']['force_service_area'] ?? $settings->force_service_area;
                 $settings->next_booking_slot_only = $data['settings']['next_booking_slot_only'] ?? $settings->next_booking_slot_only;
+                $settings->restrict_home_commute = $data['settings']['restrict_home_commute'] ?? $settings->restrict_home_commute;
+                if (array_key_exists('home_commute_minutes', $data['settings'])) {
+                    $settings->home_commute_minutes = $data['settings']['home_commute_minutes'];
+                }
                 
                 $settings->tax_enabled = isset($data['settings']['tax_enabled']) ? $data['settings']['tax_enabled'] : $settings->tax_enabled;
                 $settings->tax_rate = isset($data['settings']['tax_rate']) ? $data['settings']['tax_rate'] : $settings->tax_rate;
@@ -2126,5 +2186,32 @@ class VendorController extends Controller
         } catch (\Exception $e) {
             Log::warning("Failed to populate fallback portfolio images for vendor {$vendor->id}: " . $e->getMessage());
         }
+    }
+
+    /**
+     * Resolve organization's commute settings from portal_settings.
+     *
+     * @return array{max_commute_minutes: ?int, restrict_home_commute: bool}
+     */
+    private function resolveOrgCommuteSettings(?int $orgId): array
+    {
+        if (!$orgId) {
+            return ['max_commute_minutes' => null, 'restrict_home_commute' => false];
+        }
+        $orgUuid = Organization::where('id', $orgId)->value('uuid');
+        $portalSettings = app(\App\Services\SettingsService::class)->get($orgUuid, 'portal_settings');
+        $maxCap = null;
+        $restrictHome = false;
+        if (is_array($portalSettings)) {
+            if (isset($portalSettings['max_commute_minutes']) && is_numeric($portalSettings['max_commute_minutes'])) {
+                $cap = (int) $portalSettings['max_commute_minutes'];
+                $maxCap = $cap > 0 ? $cap : null;
+            }
+            $restrictHome = !empty($portalSettings['restrict_home_commute']);
+        }
+        return [
+            'max_commute_minutes' => $maxCap,
+            'restrict_home_commute' => $restrictHome,
+        ];
     }
 }

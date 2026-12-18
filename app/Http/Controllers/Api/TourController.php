@@ -1980,7 +1980,26 @@ class TourController extends Controller
                     'portal_settings.finished_areas_free_allowance' => 'nullable|numeric|min:0',
                     'portal_settings.finished_areas_rate_per_sq_ft' => 'nullable|numeric|min:0',
                     'portal_settings.finished_areas_enable_allowance' => 'nullable|boolean',
+                    'portal_settings.only_pay_travel_between_appointments' => 'nullable|boolean',
+                    'portal_settings.cancellation_threshold_hours' => 'nullable|integer|min:0|max:720',
+                    'portal_settings.cancellation_fee_percentage' => 'nullable|numeric|min:0|max:100',
+                    'portal_settings.allow_cancel_after_threshold' => 'nullable|boolean',
+                    'portal_settings.default_commute_minutes' => 'nullable|integer|min:1',
+                    'portal_settings.max_commute_minutes' => 'nullable|integer|min:1',
+                    'portal_settings.restrict_home_commute' => 'nullable|boolean',
                 ]);
+
+                $defaultCommute = $validated['portal_settings']['default_commute_minutes'] ?? null;
+                $maxCommute = $validated['portal_settings']['max_commute_minutes'] ?? null;
+                if ($defaultCommute !== null && $maxCommute !== null && (int) $defaultCommute > (int) $maxCommute) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Default commute time cannot exceed maximum commute time.',
+                        'errors' => [
+                            'portal_settings.default_commute_minutes' => ['Default commute time cannot exceed maximum commute time.'],
+                        ],
+                    ], 422);
+                }
 
                 $settingsService = app(\App\Services\SettingsService::class);
                 $setting = $settingsService->set(
@@ -2271,6 +2290,9 @@ class TourController extends Controller
                     'booking_cutoff_time' => '17:00',
                     'allow_print_request' => true,
                     'allow_booking_through_lunch' => false,
+                    'cancellation_threshold_hours' => 24,
+                    'cancellation_fee_percentage' => 25.00,
+                    'allow_cancel_after_threshold' => true,
                 ];
             }
 

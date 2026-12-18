@@ -1730,8 +1730,8 @@ class Invoice extends Model
         $allOrderServiceIds = $allOrderServices->pluck('id')->toArray();
 
         foreach ($activeInvoices as $invoice) {
-            // Skip upgrade / difference invoices
-            if (str_starts_with($invoice->notes ?? '', 'Upgrade for')) {
+            // Skip upgrade / difference invoices and late cancellation fee invoices
+            if (str_starts_with($invoice->notes ?? '', 'Upgrade for') || str_starts_with($invoice->notes ?? '', 'Late Cancellation Fee')) {
                 continue;
             }
 

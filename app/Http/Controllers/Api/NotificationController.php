@@ -221,6 +221,27 @@ class NotificationController extends Controller
         ]);
     }
 
+    public function markAllAsRead(): JsonResponse
+    {
+        $user = Auth::user();
+        if (!$user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'User not authenticated',
+            ], 401);
+        }
+
+        $updatedCount = $this->visibleNotificationsQuery($user)
+            ->where('is_read', false)
+            ->update(['is_read' => true]);
+
+        return response()->json([
+            'success' => true,
+            'updated_count' => $updatedCount,
+            'message' => 'All notifications marked as read',
+        ]);
+    }
+
     /**
      * Enrich notifications with their complete related order, agent, and property data
      */

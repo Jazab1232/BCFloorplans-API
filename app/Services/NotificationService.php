@@ -62,6 +62,10 @@ class NotificationService
         $notifications = [];
 
         // Notify agent
+        $model->loadMissing(['services.service', 'services.option', 'slots.vendor', 'slots.service']);
+        $servicesSnapshot = self::buildServicesSnapshot($model);
+        $orderSummary = self::buildOrderCreationSummary($model, $servicesSnapshot);
+
         $propertyId = $model->property_id ?? null;
         $propertyUuid = $model->property?->uuid ?? null;
         $propertyAddress = $model->property_address ?? null;
@@ -78,12 +82,14 @@ class NotificationService
                 'source' => class_basename($model),
                 'source_id' => $model->uuid,
                 'type' => 'order_created',
-                'description' => "Your order #{$model->id} has been created successfully",
+                'description' => "Order #{$model->id} created — {$orderSummary}",
                 'diff_data' => [],
                 'meta_data' => [
                     'order_id' => $model->id,
                     'order_uuid' => $model->uuid,
                     'amount' => $model->amount,
+                    'summary' => $orderSummary,
+                    'services_snapshot' => $servicesSnapshot,
                     'property_id' => $propertyId,
                     'property_uuid' => $propertyUuid,
                     'property_address' => $propertyAddress,
@@ -103,12 +109,14 @@ class NotificationService
             'source' => class_basename($model),
             'source_id' => $model->uuid,
             'type' => 'admin_order_created',
-            'description' => "Order #{$model->id} created by " . self::getCreatorEmail(),
+            'description' => "Order #{$model->id} created by " . self::getCreatorName() . " — {$orderSummary}",
             'diff_data' => [],
             'meta_data' => [
                 'order_id' => $model->id,
                 'order_uuid' => $model->uuid,
                 'amount' => $model->amount,
+                'summary' => $orderSummary,
+                'services_snapshot' => $servicesSnapshot,
                 'property_id' => $propertyId,
                 'property_uuid' => $propertyUuid,
                 'property_address' => $propertyAddress,
@@ -307,7 +315,7 @@ class NotificationService
             'source' => class_basename($model),
             'source_id' => $model->uuid,
             'type' => 'admin_order_deleted',
-            'description' => "Order #{$model->id} deleted by " . self::getCreatorEmail(),
+            'description' => "Order #{$model->id} deleted by " . self::getCreatorName(),
             'diff_data' => [],
             'meta_data' => [
                 'order_id' => $model->id,
@@ -486,41 +494,141 @@ class NotificationService
             ];
         }
 
-        // Build changes summary
+        // Build human-readable changes summary & structured change_items
         $summary = [];
+        $changeItems = [];
 
-        if (!empty($analysis['services']['added'])) {
-            $count = count($analysis['services']['added']);
-            $summary[] = "{$count} service(s) added";
+        foreach ($analysis['services']['added'] as $svc) {
+            $opt = $svc['data']['option']['title'] ?? null;
+            $label = $svc['name'] . ($opt ? " ({$opt})" : '');
+            $amt = isset($svc['amount']) ? '$' . number_format((float) $svc['amount'], 2) : null;
+            $summary[] = "Added {$label}";
+            $changeItems[] = [
+                'action' => 'added',
+                'category' => 'service',
+                'label' => $label,
+                'detail' => $amt,
+                'vendor_uuid' => $svc['vendor_uuid'] ?? null,
+            ];
         }
-        if (!empty($analysis['services']['removed'])) {
-            $count = count($analysis['services']['removed']);
-            $summary[] = "{$count} service(s) removed";
+        foreach ($analysis['services']['removed'] as $svc) {
+            $opt = $svc['data']['option']['title'] ?? null;
+            $label = $svc['name'] . ($opt ? " ({$opt})" : '');
+            $amt = isset($svc['amount']) ? '$' . number_format((float) $svc['amount'], 2) : null;
+            $summary[] = "Removed {$label}";
+            $changeItems[] = [
+                'action' => 'removed',
+                'category' => 'service',
+                'label' => $label,
+                'detail' => $amt,
+                'vendor_uuid' => $svc['vendor_uuid'] ?? null,
+            ];
         }
-        if (!empty($analysis['services']['modified'])) {
-            $count = count($analysis['services']['modified']);
-            $summary[] = "{$count} service(s) modified";
+        foreach ($analysis['services']['modified'] as $svc) {
+            $beforeOpt = $svc['before']['option']['title'] ?? null;
+            $afterOpt = $svc['after']['option']['title'] ?? null;
+            $beforeAmt = isset($svc['before']['amount']) ? '$' . number_format((float) $svc['before']['amount'], 2) : null;
+            $afterAmt = isset($svc['after']['amount']) ? '$' . number_format((float) $svc['after']['amount'], 2) : null;
+            $beforeText = trim(($beforeOpt ? $beforeOpt . ' ' : '') . ($beforeAmt ?? ''));
+            $afterText = trim(($afterOpt ? $afterOpt . ' ' : '') . ($afterAmt ?? ''));
+            $summary[] = "Updated {$svc['name']}";
+            $changeItems[] = [
+                'action' => 'modified',
+                'category' => 'service',
+                'label' => $svc['name'],
+                'before' => $beforeText ?: null,
+                'after' => $afterText ?: null,
+                'vendor_uuid' => self::getVendorUuid($svc['after'] ?? []) ?? self::getVendorUuid($svc['before'] ?? []),
+            ];
         }
-        if (!empty($analysis['slots']['added'])) {
-            $count = count($analysis['slots']['added']);
-            $summary[] = "{$count} slot(s) added";
+        foreach ($analysis['slots']['added'] as $slot) {
+            $slotDesc = self::formatSlotChangeLabel($slot);
+            $vendor = self::getVendorById($slot['vendor_id'] ?? null);
+            $summary[] = "Slot added: {$slotDesc['label']}";
+            $changeItems[] = [
+                'action' => 'added',
+                'category' => 'slot',
+                'label' => $slotDesc['label'],
+                'detail' => $slotDesc['detail'],
+                'vendor_uuid' => $vendor?->uuid,
+            ];
         }
-        if (!empty($analysis['slots']['removed'])) {
-            $count = count($analysis['slots']['removed']);
-            $summary[] = "{$count} slot(s) removed";
+        foreach ($analysis['slots']['removed'] as $slot) {
+            $slotDesc = self::formatSlotChangeLabel($slot);
+            $vendor = self::getVendorById($slot['vendor_id'] ?? null);
+            $summary[] = "Slot removed: {$slotDesc['label']}";
+            $changeItems[] = [
+                'action' => 'removed',
+                'category' => 'slot',
+                'label' => $slotDesc['label'],
+                'detail' => $slotDesc['detail'],
+                'vendor_uuid' => $vendor?->uuid,
+            ];
+        }
+        foreach ($analysis['slots']['modified'] as $slotChange) {
+            $beforeDesc = self::formatSlotChangeLabel($slotChange['before'] ?? []);
+            $afterDesc = self::formatSlotChangeLabel($slotChange['after'] ?? []);
+            $vendor = self::getVendorById($slotChange['after']['vendor_id'] ?? $slotChange['before']['vendor_id'] ?? null);
+            $summary[] = "Slot rescheduled: {$afterDesc['label']}";
+            $changeItems[] = [
+                'action' => 'modified',
+                'category' => 'slot',
+                'label' => $afterDesc['label'],
+                'before' => $beforeDesc['detail'],
+                'after' => $afterDesc['detail'],
+                'vendor_uuid' => $vendor?->uuid,
+            ];
         }
         if ($analysis['amount']) {
             $amt = $analysis['amount'];
-            $summary[] = "Amount {$amt['type']} by $" . number_format(abs($amt['difference']), 2);
+            $oldStr = '$' . number_format($amt['old'], 2);
+            $newStr = '$' . number_format($amt['new'], 2);
+            $summary[] = "Total {$oldStr} → {$newStr}";
+            $changeItems[] = [
+                'action' => 'modified',
+                'category' => 'amount',
+                'label' => 'Order Total',
+                'before' => $oldStr,
+                'after' => $newStr,
+            ];
         }
         if ($analysis['status']) {
-            $summary[] = "Status changed to '{$analysis['status']['new']}'";
+            $summary[] = "Status: {$analysis['status']['new']}";
+            $changeItems[] = [
+                'action' => 'modified',
+                'category' => 'status',
+                'label' => 'Order Status',
+                'before' => $analysis['status']['old'] ?? 'N/A',
+                'after' => $analysis['status']['new'] ?? 'N/A',
+            ];
         }
         if ($analysis['payment_status']) {
-            $summary[] = "Payment status changed to '{$analysis['payment_status']['new']}'";
+            $summary[] = "Payment: {$analysis['payment_status']['new']}";
+            $changeItems[] = [
+                'action' => 'modified',
+                'category' => 'payment_status',
+                'label' => 'Payment Status',
+                'before' => $analysis['payment_status']['old'] ?? 'N/A',
+                'after' => $analysis['payment_status']['new'] ?? 'N/A',
+            ];
         }
 
+        $isPriceOnlyChange = empty($analysis['services']['added'])
+            && empty($analysis['services']['removed'])
+            && empty($analysis['slots']['added'])
+            && empty($analysis['slots']['removed'])
+            && empty($analysis['slots']['modified'])
+            && empty($analysis['status'])
+            && empty($analysis['payment_status'])
+            && (!empty($analysis['amount']) || !empty($analysis['services']['modified']))
+            && collect($analysis['services']['modified'])->every(
+                fn ($m) => ($m['changed_fields'] ?? []) === ['amount']
+            );
+
         $analysis['changes_summary'] = $summary;
+        $analysis['change_items'] = $changeItems;
+        $analysis['is_price_only_change'] = $isPriceOnlyChange;
+        $analysis['price_change_reason'] = $diff['price_change_reason'] ?? null;
 
         return $analysis;
     }
@@ -544,17 +652,26 @@ class NotificationService
             $details['amount_change'] = $analysis['amount'];
         }
 
+        $isPriceOnly = !empty($analysis['is_price_only_change']);
+        $plainSummary = self::buildPlainUpdateSummary($analysis, self::getCreatorName());
+
         return [
             'uuid' => Str::uuid(),
             'source' => class_basename($model),
             'source_id' => $model->uuid,
-            'type' => 'order_updated',
-            'description' => $description,
+            'type' => $isPriceOnly ? 'price_changed' : 'order_updated',
+            'description' => $plainSummary,
             'diff_data' => $diff,
             'meta_data' => [
                 'order_id' => $model->id,
                 'order_uuid' => $model->uuid,
+                'property_id' => $model->property_id ?? null,
+                'property_uuid' => $model->property?->uuid ?? null,
+                'property_address' => $model->property_address ?? null,
+                'property_location' => $model->property_location ?? null,
+                'summary' => $plainSummary,
                 'changes_summary' => $analysis['changes_summary'],
+                'change_items' => $analysis['change_items'] ?? [],
                 'details' => $details,
             ],
             'agent_uuid' => $model->agent->uuid,
@@ -613,6 +730,11 @@ class NotificationService
             $agentPhone = $model->agent?->primary_phone ?? $model->agent?->secondary_phone ?? null;
             $agentCompany = $model->agent?->company_name ?? null;
 
+            $vendorChangeItems = array_values(array_filter(
+                $analysis['change_items'] ?? [],
+                fn ($item) => ($item['vendor_uuid'] ?? null) === $vendorUuid
+            ));
+
             $notifications[] = [
                 'uuid' => Str::uuid(),
                 'source' => class_basename($model),
@@ -624,6 +746,7 @@ class NotificationService
                     'order_id' => $model->id,
                     'order_uuid' => $model->uuid,
                     'changes_summary' => $changeParts,
+                    'change_items' => $vendorChangeItems,
                     'details' => $details,
                     'property_id' => $model->property_id ?? null,
                     'property_uuid' => $model->property?->uuid ?? null,
@@ -670,21 +793,41 @@ class NotificationService
             $details['status_change'] = $analysis['status'];
         }
 
+        $agentUuid = $model->agent?->uuid ?? null;
+        $agentName = $model->agent ? trim("{$model->agent->first_name} {$model->agent->last_name}") : null;
+        $agentEmail = $model->agent?->email ?? null;
+        $agentPhone = $model->agent?->primary_phone ?? $model->agent?->secondary_phone ?? null;
+        $agentCompany = $model->agent?->company_name ?? null;
+
+        $isPriceOnly = !empty($analysis['is_price_only_change']);
+        $plainSummary = self::buildPlainUpdateSummary($analysis, self::getCreatorName());
+
         return [
             'uuid' => Str::uuid(),
             'source' => class_basename($model),
             'source_id' => $model->uuid,
-            'type' => 'admin_order_updated',
-            'description' => $description,
+            'type' => $isPriceOnly ? 'admin_price_changed' : 'admin_order_updated',
+            'description' => $plainSummary,
             'diff_data' => $diff,
             'meta_data' => [
                 'order_id' => $model->id,
                 'order_uuid' => $model->uuid,
+                'property_id' => $model->property_id ?? null,
+                'property_uuid' => $model->property?->uuid ?? null,
+                'property_address' => $model->property_address ?? null,
+                'property_location' => $model->property_location ?? null,
+                'agent_uuid' => $agentUuid,
+                'agent_name' => $agentName,
+                'agent_email' => $agentEmail,
+                'agent_phone' => $agentPhone,
+                'agent_company' => $agentCompany,
+                'summary' => $plainSummary,
                 'changes_summary' => $analysis['changes_summary'],
+                'change_items' => $analysis['change_items'] ?? [],
                 'details' => $details,
                 'updated_by' => self::getCreatorEmail(),
             ],
-            'agent_uuid' => null,
+            'agent_uuid' => $agentUuid,
             'vendor_uuids' => null,
             'user_uuid' => null,
             'role' => 'admin',
@@ -693,12 +836,151 @@ class NotificationService
     }
 
     /**
+     * Build a clear, plain-English summary explaining what changed and why.
+     */
+    protected static function buildPlainUpdateSummary(array $analysis, string $actorName): string
+    {
+        $items = $analysis['change_items'] ?? [];
+        $reason = $analysis['price_change_reason'] ?? null;
+
+        if (!empty($analysis['is_price_only_change'])) {
+            $serviceParts = [];
+            $totalPart = null;
+
+            foreach ($items as $item) {
+                if (($item['category'] ?? '') === 'service' && !empty($item['before']) && !empty($item['after'])) {
+                    $serviceParts[] = "{$item['label']} from {$item['before']} to {$item['after']}";
+                } elseif (($item['category'] ?? '') === 'amount' && !empty($item['before']) && !empty($item['after'])) {
+                    $totalPart = "Order total {$item['before']} to {$item['after']}";
+                }
+            }
+
+            $prefix = $reason ?: "{$actorName} updated the order price";
+            $details = implode(', ', array_filter([...$serviceParts, $totalPart]));
+            return $details ? "{$prefix}: {$details}" : $prefix;
+        }
+
+        $phrases = [];
+        foreach ($items as $item) {
+            $cat = $item['category'] ?? '';
+            $action = $item['action'] ?? 'modified';
+            $label = $item['label'] ?? 'Item';
+            if ($cat === 'amount' && !empty($item['before']) && !empty($item['after'])) {
+                $phrases[] = "order total changed from {$item['before']} to {$item['after']}";
+            } elseif (!empty($item['before']) && !empty($item['after'])) {
+                $phrases[] = "{$label} changed from {$item['before']} to {$item['after']}";
+            } elseif ($action === 'added') {
+                $phrases[] = "added {$label}";
+            } elseif ($action === 'removed') {
+                $phrases[] = "removed {$label}";
+            } else {
+                $phrases[] = "updated {$label}";
+            }
+        }
+
+        if (empty($phrases)) {
+            return "{$actorName} updated the order";
+        }
+
+        return "{$actorName} " . implode(', ', $phrases);
+    }
+
+    /**
+     * Snapshot booked services & slots for order creation notifications
+     */
+    protected static function buildServicesSnapshot($model): array
+    {
+        $snapshot = [];
+        $slotsByServiceId = collect($model->slots ?? [])->groupBy('service_id');
+
+        foreach ($model->services ?? [] as $orderService) {
+            $serviceName = $orderService->service->name ?? 'Service';
+            $optionTitle = $orderService->option->title ?? null;
+            $serviceSlots = [];
+
+            foreach ($slotsByServiceId->get($orderService->service_id, collect()) as $slot) {
+                $vendorName = $slot->vendor
+                    ? trim("{$slot->vendor->first_name} {$slot->vendor->last_name}")
+                    : null;
+                $serviceSlots[] = [
+                    'date' => $slot->date ?? null,
+                    'start_time' => $slot->start_time ?? null,
+                    'end_time' => $slot->end_time ?? null,
+                    'vendor_name' => $vendorName,
+                ];
+            }
+
+            $snapshot[] = [
+                'service_id' => $orderService->service_id,
+                'service_name' => $serviceName,
+                'option_title' => $optionTitle,
+                'amount' => (float) ($orderService->amount ?? 0),
+                'slots' => $serviceSlots,
+            ];
+        }
+
+        return $snapshot;
+    }
+
+    /**
+     * Build concise 1-line summary for order creation
+     */
+    protected static function buildOrderCreationSummary($model, array $servicesSnapshot): string
+    {
+        $count = count($servicesSnapshot);
+        $amountStr = '$' . number_format((float) ($model->amount ?? 0), 2);
+        $parts = ["{$count} service" . ($count === 1 ? '' : 's') . " ({$amountStr})"];
+
+        foreach ($servicesSnapshot as $svc) {
+            if (!empty($svc['slots'][0]['date'])) {
+                $first = $svc['slots'][0];
+                $slotText = $first['date'];
+                if (!empty($first['vendor_name'])) {
+                    $slotText .= " ({$first['vendor_name']})";
+                }
+                $parts[] = "Next: {$slotText}";
+                break;
+            }
+        }
+
+        return implode(' · ', $parts);
+    }
+
+    /**
+     * Format a slot array into a concise label & detail string
+     */
+    protected static function formatSlotChangeLabel(array $slot): array
+    {
+        $serviceName = $slot['service']['name'] ?? null;
+        if (!$serviceName && !empty($slot['service_id'])) {
+            $serviceName = \App\Models\Service::where('id', $slot['service_id'])->value('name');
+        }
+        $serviceName = $serviceName ?: 'Service';
+
+        $vendor = self::getVendorById($slot['vendor_id'] ?? null);
+        $vendorName = $vendor ? trim("{$vendor->first_name} {$vendor->last_name}") : null;
+
+        $date = $slot['date'] ?? '';
+        $time = '';
+        if (!empty($slot['start_time'])) {
+            $time = $slot['start_time'] . (!empty($slot['end_time']) ? " - {$slot['end_time']}" : '');
+        }
+        $detail = trim(implode(' ', array_filter([$date, $time, $vendorName ? "· {$vendorName}" : null])));
+
+        return [
+            'label' => $vendorName ? "{$serviceName} ({$vendorName})" : $serviceName,
+            'detail' => $detail ?: 'Unscheduled',
+        ];
+    }
+
+    /**
      * Helper: Get service name from service data
      */
     protected static function getServiceName(array $serviceData): string
     {
-        return $serviceData['option']['title'] 
-            ?? $serviceData['service']['name'] 
+        return $serviceData['service']['name']
+            ?? $serviceData['service_name']
+            ?? $serviceData['option']['title']
             ?? 'Unknown Service';
     }
 
@@ -940,10 +1222,25 @@ class NotificationService
             $scopeLabel .= " (Inv #{$options['invoice_number']})";
         }
 
+        $paymentSummary = $options['payment_summary'] ?? null;
+        $currency = $paymentDetails['currency'] ?? 'CAD';
+        $paidAmountStr = '$' . number_format((float) ($paymentDetails['amount'] ?? 0), 2) . " {$currency}";
+        $payerName = $paymentDetails['agent_name'] ?? 'Agent';
+
+        $balanceText = '';
+        if (is_array($paymentSummary)) {
+            $rem = (float) ($paymentSummary['remaining_balance'] ?? 0);
+            $balanceText = $rem <= 0.009
+                ? ' — Paid in Full'
+                : ' — $' . number_format($rem, 2) . " {$currency} left to be paid";
+        }
+
+        $cleanScope = preg_replace('/^Service:\s*/i', '', $scopeLabel);
+
         if (!empty($options['agent_uuid'])) {
             $agentDescription = $paidByAdmin
-                ? "Payment of \${$paymentDetails['amount']} {$paymentDetails['currency']} recorded for your order #{$order->id} [{$scopeLabel}] by {$creatorName}"
-                : "Payment of \${$paymentDetails['amount']} {$paymentDetails['currency']} received successfully for order #{$order->id} [{$scopeLabel}]";
+                ? "{$creatorName} recorded {$paidAmountStr} payment for {$cleanScope} (Order #{$order->id}){$balanceText}"
+                : "You paid {$paidAmountStr} for {$cleanScope} (Order #{$order->id}){$balanceText}";
 
             $notifications[] = [
                 'uuid' => Str::uuid(),
@@ -964,6 +1261,8 @@ class NotificationService
                     'payment_type' => $paymentDetails['payment_type'] ?? null,
                     'payment_scope' => $scopeLabel,
                     'payment_method' => $paymentDetails['payment_method'] ?? null,
+                    'payment_summary' => $paymentSummary,
+                    'summary' => $agentDescription,
                     'receipt_url' => $paymentDetails['receipt_url'] ?? null,
                     'timestamp' => $paymentDetails['timestamp'] ?? null,
                     'property_address' => $options['property_address'] ?? null,
@@ -986,8 +1285,8 @@ class NotificationService
         }
 
         $adminDescription = $paidByAdmin
-            ? "Payment of \${$paymentDetails['amount']} {$paymentDetails['currency']} recorded by {$creatorName} for {$paymentDetails['agent_name']} - order #{$order->id} [{$scopeLabel}]"
-            : "Payment of \${$paymentDetails['amount']} {$paymentDetails['currency']} received from {$paymentDetails['agent_name']} for order #{$order->id} [{$scopeLabel}]";
+            ? "{$payerName} paid {$paidAmountStr} for {$cleanScope} (recorded by {$creatorName}){$balanceText}"
+            : "{$payerName} paid {$paidAmountStr} for {$cleanScope}{$balanceText}";
 
         $notifications[] = [
             'uuid' => Str::uuid(),
@@ -1009,6 +1308,8 @@ class NotificationService
                 'payment_type' => $paymentDetails['payment_type'] ?? null,
                 'payment_scope' => $scopeLabel,
                 'payment_method' => $paymentDetails['payment_method'] ?? null,
+                'payment_summary' => $paymentSummary,
+                'summary' => $adminDescription,
                 'is_quickbooks_synced' => $metadata['is_quickbooks_synced'] ?? null,
                 'quickbooks_invoice_id' => $metadata['quickbooks_invoice_id'] ?? null,
                 'timestamp' => $paymentDetails['timestamp'] ?? null,

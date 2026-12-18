@@ -8,7 +8,7 @@ class VendorSetting extends Model
     protected $fillable = [
         'uuid', 'vendor_id', 'payment_per_km', 
         'enable_service_area', 'force_service_area', 'is_kilometers',
-        'next_booking_slot_only',
+        'next_booking_slot_only', 'restrict_home_commute', 'home_commute_minutes',
         'tax_enabled', 'tax_rate', 'tax_number',
         'tax_country', 'tax_type',
         'tax_number_gst_hst', 'tax_number_pst', 'tax_number_qst', 'tax_number_us',
@@ -17,6 +17,8 @@ class VendorSetting extends Model
     protected $casts = [
         'is_kilometers' => 'boolean',
         'next_booking_slot_only' => 'boolean',
+        'restrict_home_commute' => 'boolean',
+        'home_commute_minutes' => 'integer',
         'tax_enabled' => 'boolean',
         'tax_exempt' => 'boolean',
         'tax_rate' => 'float',

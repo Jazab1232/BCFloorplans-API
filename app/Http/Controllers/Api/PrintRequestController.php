@@ -103,6 +103,8 @@ class PrintRequestController extends Controller
             }
 
             $adminUsers = $adminQuery->get();
+            $sheetMeta = self::resolvePrintRequestMeta($printRequest, $featureSheet, $address);
+            $sheetLabel = $sheetMeta['sheet_name'];
 
             foreach ($adminUsers as $adminUser) {
                 // 1. In-app notification for Admin
@@ -111,14 +113,14 @@ class PrintRequestController extends Controller
                         'source' => 'PrintRequest',
                         'source_id' => $printRequest->uuid,
                         'type' => 'print_request',
-                        'description' => "New print request received from {$agentName} for {$address} ({$printRequest->copies} copies).",
+                        'description' => "{$agentName} requested {$printRequest->copies} copies of {$sheetLabel} ({$address}).",
                         'user_uuid' => $adminUser->uuid,
                         'agent_uuid' => $agent?->uuid,
                         'role' => 'admin',
                         'created_by_name' => $agentName,
                         'organization_id' => $orgId,
                         'diff_data' => [],
-                        'meta_data' => [
+                        'meta_data' => array_merge($sheetMeta, [
                             'print_request_uuid' => $printRequest->uuid,
                             'feature_sheet_uuid' => $featureSheet?->uuid,
                             'tour_file_uuid' => $printRequest->tour_file_id,
@@ -128,7 +130,7 @@ class PrintRequestController extends Controller
                             'copies' => $printRequest->copies,
                             'agent_name' => $agentName,
                             'agent_email' => $agent?->email,
-                        ],
+                        ]),
                     ]);
                 } catch (\Throwable $notifEx) {
                     Log::warning("Failed creating admin print request notification for {$adminUser->email}: " . $notifEx->getMessage());
@@ -163,14 +165,14 @@ class PrintRequestController extends Controller
                         'source' => 'PrintRequest',
                         'source_id' => $printRequest->uuid,
                         'type' => 'print_request',
-                        'description' => "Your print request for {$address} ({$printRequest->copies} copies) has been submitted.",
+                        'description' => "Print request submitted: {$printRequest->copies} copies of {$sheetLabel} ({$address}).",
                         'user_uuid' => null,
                         'agent_uuid' => $agent->uuid,
                         'role' => 'agent',
                         'created_by_name' => 'System',
                         'organization_id' => $orgId,
                         'diff_data' => [],
-                            'meta_data' => [
+                        'meta_data' => array_merge($sheetMeta, [
                             'print_request_uuid' => $printRequest->uuid,
                             'feature_sheet_uuid' => $featureSheet?->uuid,
                             'tour_file_uuid' => $printRequest->tour_file_id,
@@ -178,7 +180,7 @@ class PrintRequestController extends Controller
                             'order_uuid' => $order?->uuid ?? (string) ($featureSheet?->order_id ?? ''),
                             'property_address' => $address,
                             'copies' => $printRequest->copies,
-                        ],
+                        ]),
                     ]);
                 } catch (\Throwable $agNotifEx) {
                     Log::warning("Failed creating agent print request submission notification: " . $agNotifEx->getMessage());
@@ -248,6 +250,8 @@ class PrintRequestController extends Controller
                     }
 
                     $adminUsers = $adminQuery->get();
+                    $sheetMeta = self::resolvePrintRequestMeta($printRequest, $featureSheet, $address);
+                    $sheetLabel = $sheetMeta['sheet_name'];
 
                     foreach ($adminUsers as $adminUser) {
                         // 1. In-portal notification
@@ -256,21 +260,21 @@ class PrintRequestController extends Controller
                                 'source' => 'PrintRequest',
                                 'source_id' => $printRequest->uuid,
                                 'type' => 'admin_print_request_ready',
-                                'description' => "Feature sheet for order #{$featureSheet->order_id} is published and ready for printing ({$printRequest->copies} copies).",
+                                'description' => "{$sheetLabel} ({$printRequest->copies} copies) for Order #{$featureSheet->order_id} is published & ready to print.",
                                 'user_uuid' => $adminUser->uuid,
                                 'agent_uuid' => $agent?->uuid,
                                 'role' => 'admin',
                                 'created_by_name' => 'System',
                                 'organization_id' => $orgId,
                                 'diff_data' => [],
-                                'meta_data' => [
+                                'meta_data' => array_merge($sheetMeta, [
                                     'print_request_uuid' => $printRequest->uuid,
                                     'feature_sheet_uuid' => $featureSheet->uuid,
                                     'order_id' => $order?->id ?? $featureSheet->order_id,
                                     'order_uuid' => $order?->uuid ?? (string) $featureSheet->order_id,
                                     'property_address' => $address,
                                     'copies' => $printRequest->copies,
-                                ],
+                                ]),
                             ]);
                         } catch (\Throwable $notifEx) {
                             Log::warning("Failed creating admin print ready notification: " . $notifEx->getMessage());
@@ -662,10 +666,13 @@ class PrintRequestController extends Controller
             $orgId = $order?->organization_id ?? $agent->organization_id ?? $printRequest->organization_id;
             $organization = $orgId ? \App\Models\Organization::find($orgId) : null;
 
+            $sheetMeta = self::resolvePrintRequestMeta($printRequest, $featureSheet, $address);
+            $sheetLabel = $sheetMeta['sheet_name'];
+
             $isCompleted = ($newStatus === 'Completed');
             $description = $isCompleted
-                ? "Your print request for {$address} ({$printRequest->copies} copies) has been marked as Completed!"
-                : "Your print request for {$address} ({$printRequest->copies} copies) status changed to {$newStatus}.";
+                ? "Print request completed: {$printRequest->copies} copies of {$sheetLabel} ({$address})."
+                : "Print request for {$sheetLabel} ({$printRequest->copies} copies, {$address}) is now {$newStatus}.";
 
             // 1. In-app notification for the Agent
             try {
@@ -685,7 +692,7 @@ class PrintRequestController extends Controller
                             'new' => $newStatus,
                         ],
                     ],
-                    'meta_data' => [
+                    'meta_data' => array_merge($sheetMeta, [
                         'print_request_uuid' => $printRequest->uuid,
                         'feature_sheet_uuid' => $featureSheet?->uuid,
                         'order_id' => $order?->id ?? $featureSheet?->order_id,
@@ -693,7 +700,7 @@ class PrintRequestController extends Controller
                         'property_address' => $address,
                         'copies' => $printRequest->copies,
                         'status' => $newStatus,
-                    ],
+                    ]),
                 ]);
             } catch (\Throwable $notifEx) {
                 Log::warning("Failed creating agent status change notification: " . $notifEx->getMessage());
@@ -723,5 +730,37 @@ class PrintRequestController extends Controller
         } catch (\Throwable $e) {
             Log::warning("Failed to dispatch agent print request status change notification: " . $e->getMessage());
         }
+    }
+
+    /**
+     * Build structured sheet & copy metadata for print request notifications.
+     */
+    protected static function resolvePrintRequestMeta(PrintRequest $printRequest, ?FeatureSheet $featureSheet, string $address): array
+    {
+        $templateKey = $featureSheet?->template_key ?? null;
+        $rawType = $featureSheet?->type ?? null;
+        $sheetType = $rawType ? ucwords(str_replace(['_', '-'], ' ', $rawType)) : null;
+
+        if ($templateKey) {
+            $prettyTemplate = ucwords(str_replace(['_', '-'], ' ', $templateKey));
+            $sheetName = $sheetType ? "{$prettyTemplate} ({$sheetType})" : $prettyTemplate;
+        } elseif ($sheetType) {
+            $sheetName = $sheetType;
+        } elseif (!empty($printRequest->tour_file_id)) {
+            $sheetName = 'Uploaded PDF Sheet';
+        } else {
+            $sheetName = 'Feature Sheet';
+        }
+
+        return [
+            'sheet_name' => $sheetName,
+            'sheet_type' => $sheetType ?? 'Feature Sheet',
+            'template_key' => $templateKey,
+            'with_bleed' => (bool) ($printRequest->with_bleed ?? false),
+            'print_status' => $printRequest->status ?? 'Pending',
+            'notes' => $printRequest->additional_info ?: null,
+            'amount' => $printRequest->amount ?? null,
+            'summary' => "{$printRequest->copies} copies · {$sheetName}",
+        ];
     }
 }
