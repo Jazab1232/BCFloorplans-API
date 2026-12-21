@@ -50,6 +50,10 @@ class OrderCancellationController extends Controller
                 ], 404);
             }
 
+            if (!$this->authorizeCancellation($request->user(), $order)) {
+                return response()->json(['success' => false, 'message' => 'Unauthorized to preview this cancellation.'], 403);
+            }
+
             if ($order->order_status === 'Cancelled') {
                 return response()->json([
                     'success' => false,
@@ -59,12 +63,13 @@ class OrderCancellationController extends Controller
 
             $orgId = $order->organization_id;
             $org = $order->organization ?? \App\Models\Organization::find($orgId);
-            $portalSettings = $this->getPortalSettings($org?->uuid);
+            $portalSettings = $this->getPortalSettings($org?->uuid, $request->user());
 
             list($canCancel, $isFree, $cancellationFee, $bookingTime, $deadline, $timezone) = 
                 $this->resolveCancellationState($order, $portalSettings);
 
-            $invoices = Invoice::where('order_id', $order->id)->where('status', '!=', 'void')->get();
+            $invoices = Invoice::where('order_id', $order->id)->where('status', '!=', 'void')->get()
+                ->reject(fn (Invoice $invoice) => $invoice->isAppointmentFee());
             $totalPaid = (float) $invoices->sum('paid_amount');
             $totalRefunded = (float) $invoices->sum('refunded_amount');
             $netPaid = round($totalPaid - $totalRefunded, 2);
@@ -118,6 +123,10 @@ class OrderCancellationController extends Controller
                 return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
             }
 
+            if (!$this->authorizeCancellation($request->user(), $order)) {
+                return response()->json(['success' => false, 'message' => 'Unauthorized to preview this cancellation.'], 403);
+            }
+
             $orderService = OrderService::where('order_id', $order->id)->where('uuid', $serviceUuid)->first();
             if (!$orderService) {
                 return response()->json(['success' => false, 'message' => 'Service booking not found in this order.'], 404);
@@ -125,7 +134,7 @@ class OrderCancellationController extends Controller
 
             $orgId = $order->organization_id;
             $org = $order->organization ?? \App\Models\Organization::find($orgId);
-            $portalSettings = $this->getPortalSettings($org?->uuid);
+            $portalSettings = $this->getPortalSettings($org?->uuid, $request->user());
 
             // Resolve state for this single service
             list($canCancel, $isFree, $cancellationFee, $bookingTime, $deadline, $timezone) = 
@@ -185,12 +194,16 @@ class OrderCancellationController extends Controller
     public function cancel(Request $request, string $uuid): JsonResponse
     {
         $request->validate([
-            'reason' => 'nullable|string|max:1000'
+            'reason' => 'nullable|string|max:1000',
+            'waive_fee' => 'sometimes|boolean',
         ]);
 
+        $transactionLevel = DB::transactionLevel();
         try {
+            DB::beginTransaction();
             $order = Order::with(['slots.vendor.workHours', 'agent', 'property'])
                 ->where('uuid', $uuid)
+                ->lockForUpdate()
                 ->first();
 
             if (!$order) {
@@ -216,9 +229,13 @@ class OrderCancellationController extends Controller
                 ], 403);
             }
 
+            if ($request->boolean('waive_fee') && !($user instanceof \App\Models\User)) {
+                return response()->json(['success' => false, 'message' => 'Only admins can waive cancellation fees.'], 403);
+            }
+
             $orgId = $order->organization_id;
             $org = $order->organization ?? \App\Models\Organization::find($orgId);
-            $portalSettings = $this->getPortalSettings($org?->uuid);
+            $portalSettings = $this->getPortalSettings($org?->uuid, $user);
 
             list($canCancel, $isFree, $cancellationFee, $bookingTime, $deadline, $timezone) = 
                 $this->resolveCancellationState($order, $portalSettings);
@@ -226,21 +243,29 @@ class OrderCancellationController extends Controller
             if (!$canCancel) {
                 return response()->json([
                     'success' => false,
-                    'message' => "Cancellation is not allowed after the threshold window of {$portalSettings['cancellation_threshold_hours']} hours."
+                    'message' => $this->getCancellationMessage($canCancel, $isFree, $cancellationFee, $deadline),
                 ], 422);
             }
 
             $invoices = Invoice::where('order_id', $order->id)
                 ->where('status', '!=', 'void')
                 ->with('payments')
-                ->get();
+                ->get()
+                ->reject(fn (Invoice $invoice) => $invoice->isAppointmentFee());
 
-            DB::beginTransaction();
+            if ($request->boolean('waive_fee')) {
+                $isFree = true;
+                $cancellationFee = 0.0;
+            }
+
+            if ($checkoutError = $this->revokeCheckoutLinks($order)) {
+                return $checkoutError;
+            }
 
             // 1. Update Order Status
             $order->update([
                 'order_status' => 'Cancelled',
-                'cancellation_fee' => $cancellationFee,
+                'cancellation_fee' => (float) $order->cancellation_fee + $cancellationFee,
                 'cancelled_at' => now(),
                 'cancelled_by_type' => get_class($user),
                 'cancelled_by_uuid' => $user->uuid,
@@ -248,6 +273,7 @@ class OrderCancellationController extends Controller
             ]);
 
             $order->slots()->update(['status' => 'cancelled']);
+            $order->services()->update(['status' => 'cancelled', 'media_access' => false]);
 
             // 2. Handle Invoices & Refunds
             $totalPaid = (float) $invoices->sum('paid_amount');
@@ -323,7 +349,6 @@ class OrderCancellationController extends Controller
                 ]
             ]);
         } catch (\Throwable $e) {
-            DB::rollBack();
             Log::error('Order Cancellation Error: ' . $e->getMessage(), [
                 'uuid' => $uuid,
                 'trace' => $e->getTraceAsString()
@@ -332,6 +357,10 @@ class OrderCancellationController extends Controller
                 'success' => false,
                 'message' => 'An error occurred while cancelling the order: ' . $e->getMessage()
             ], 500);
+        } finally {
+            if (DB::transactionLevel() > $transactionLevel) {
+                DB::rollBack($transactionLevel);
+            }
         }
     }
 
@@ -341,12 +370,16 @@ class OrderCancellationController extends Controller
     public function cancelService(Request $request, string $uuid, string $serviceUuid): JsonResponse
     {
         $request->validate([
-            'reason' => 'nullable|string|max:1000'
+            'reason' => 'nullable|string|max:1000',
+            'waive_fee' => 'sometimes|boolean',
         ]);
 
+        $transactionLevel = DB::transactionLevel();
         try {
+            DB::beginTransaction();
             $order = Order::with(['slots.vendor.workHours', 'agent', 'property'])
                 ->where('uuid', $uuid)
+                ->lockForUpdate()
                 ->first();
 
             if (!$order) {
@@ -373,22 +406,40 @@ class OrderCancellationController extends Controller
 
             $orgId = $order->organization_id;
             $org = $order->organization ?? \App\Models\Organization::find($orgId);
-            $portalSettings = $this->getPortalSettings($org?->uuid);
+            $portalSettings = $this->getPortalSettings($org?->uuid, $user);
+
+            if ($request->boolean('waive_fee') && !($user instanceof \App\Models\User)) {
+                return response()->json(['success' => false, 'message' => 'Only admins can waive cancellation fees.'], 403);
+            }
 
             // Resolve cancellation state for this specific service booking
+            if ($orderService->status === 'cancelled') {
+                return response()->json(['success' => false, 'message' => 'Service is already cancelled.'], 422);
+            }
+
             list($canCancel, $isFree, $cancellationFee, $bookingTime, $deadline, $timezone) = 
                 $this->resolveSingleServiceCancellationState($order, $orderService, $portalSettings);
 
             if (!$canCancel) {
                 return response()->json([
                     'success' => false,
-                    'message' => "Cancellation is not allowed after the threshold window of {$portalSettings['cancellation_threshold_hours']} hours."
+                    'message' => $this->getCancellationMessage($canCancel, $isFree, $cancellationFee, $deadline),
                 ], 422);
             }
 
             $serviceInvoice = $this->findIndividualServiceInvoice($order->id, $orderService->id);
 
-            DB::beginTransaction();
+            if ($request->boolean('waive_fee')) {
+                $isFree = true;
+                $cancellationFee = 0.0;
+            }
+
+            $hasOtherActiveServices = $order->services()->whereKeyNot($orderService->id)
+                ->where(fn ($query) => $query->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+                ->exists();
+            if ($checkoutError = $this->revokeCheckoutLinks($order, $hasOtherActiveServices ? $orderService : null)) {
+                return $checkoutError;
+            }
 
             // Track slot for calendar sync and email notifications
             $cancelledSlotId = null;
@@ -401,6 +452,7 @@ class OrderCancellationController extends Controller
                 ->get();
 
             $vendor = null;
+            $notificationSlot = $slots->first();
             foreach ($slots as $slot) {
                 $slot->loadMissing(['service', 'order.property', 'vendor']);
                 if (!$cancelledSlotId) {
@@ -496,7 +548,9 @@ class OrderCancellationController extends Controller
 
             // If no more active services exist, cancel the entire order
             $remainingActiveServicesCount = OrderService::where('order_id', $order->id)
-                ->where('status', '!=', 'cancelled')
+                ->where(function ($query) {
+                    $query->whereNull('status')->orWhere('status', '!=', 'cancelled');
+                })
                 ->count();
             if ($remainingActiveServicesCount === 0) {
                 $order->update([
@@ -521,14 +575,14 @@ class OrderCancellationController extends Controller
 
             // Trigger in-portal notifications for service cancellation
             try {
-                \App\Services\NotificationService::notifyServiceCancellation($order, $orderService, $slot?->vendor, $request->reason);
+                \App\Services\NotificationService::notifyServiceCancellation($order, $orderService, $vendor, $request->reason);
             } catch (\Throwable $e) {
                 Log::error('Failed to create in-portal notification for service cancellation: ' . $e->getMessage());
             }
 
             // Send notification email (only to agent, admins, and the specific vendor affected)
             if (!$request->boolean('suppress_email') && !$request->boolean('skip_email')) {
-                $this->sendSingleServiceCancellationEmails($order, $orderService, $vendor, $cancellationFee, $request->reason, $slot);
+                $this->sendSingleServiceCancellationEmails($order, $orderService, $vendor, $cancellationFee, $request->reason, $notificationSlot);
             }
 
             return response()->json([
@@ -543,7 +597,6 @@ class OrderCancellationController extends Controller
             ]);
 
         } catch (\Throwable $e) {
-            DB::rollBack();
             Log::error('Service Cancellation Error: ' . $e->getMessage(), [
                 'uuid' => $uuid,
                 'service_uuid' => $serviceUuid,
@@ -553,13 +606,32 @@ class OrderCancellationController extends Controller
                 'success' => false,
                 'message' => 'An error occurred while cancelling the service: ' . $e->getMessage()
             ], 500);
+        } finally {
+            if (DB::transactionLevel() > $transactionLevel) {
+                DB::rollBack($transactionLevel);
+            }
         }
     }
 
-    /**
-     * Helper to get portal settings, fallback to global defaults.
-     */
-    protected function getPortalSettings(?string $orgUuid): array
+    private function revokeCheckoutLinks(Order $order, ?OrderService $service = null): ?JsonResponse
+    {
+        try {
+            app(\App\Services\StripeCheckoutCancellationService::class)->expireOpenSessions($order, $service);
+            return null;
+        } catch (\Throwable $exception) {
+            Log::error('Could not expire Stripe Checkout sessions during cancellation', [
+                'order_id' => $order->id,
+                'order_service_id' => $service?->id,
+                'exception' => $exception::class,
+            ]);
+            return response()->json([
+                'success' => false,
+                'message' => 'Stripe checkout could not be closed. Please try cancelling again shortly.',
+            ], 503);
+        }
+    }
+
+    protected function getPortalSettings(?string $orgUuid, $user): array
     {
         $defaults = [
             'cancellation_threshold_hours' => 24,
@@ -569,10 +641,17 @@ class OrderCancellationController extends Controller
 
         try {
             $settings = $this->settings->get($orgUuid, 'portal_settings');
-            return array_merge($defaults, $settings);
+            $policy = array_merge($defaults, $settings);
         } catch (\Throwable $e) {
-            return $defaults;
+            $policy = $defaults;
         }
+
+        $policy['can_cancel_past_booking'] = $user instanceof \App\Models\User;
+        if ($policy['can_cancel_past_booking']) {
+            $policy['allow_cancel_after_threshold'] = true;
+        }
+
+        return $policy;
     }
 
     /**
@@ -580,6 +659,9 @@ class OrderCancellationController extends Controller
      */
     protected function resolveCancellationState(Order $order, array $portalSettings): array
     {
+        if ($order->order_status === 'Completed' || $order->services()->where('is_completed', true)->exists()) {
+            return [false, false, 0.0, null, null, config('app.timezone', 'UTC')];
+        }
         $timezone = config('app.timezone', 'UTC');
         $bookingTime = null;
         $deadline = null;
@@ -605,6 +687,10 @@ class OrderCancellationController extends Controller
             $deadline = $bookingTime->copy()->subHours($thresholdHours);
             
             $now = Carbon::now($timezone);
+
+            if ($now->gte($bookingTime) && !$portalSettings['can_cancel_past_booking']) {
+                return [false, false, 0.0, $bookingTime, $deadline, $timezone];
+            }
 
             if ($now->lt($deadline)) {
                 $canCancel = true;
@@ -632,6 +718,9 @@ class OrderCancellationController extends Controller
      */
     protected function resolveSingleServiceCancellationState(Order $order, OrderService $orderService, array $portalSettings): array
     {
+        if ($order->order_status === 'Cancelled' || $order->order_status === 'Completed' || $orderService->is_completed || $orderService->status === 'cancelled') {
+            return [false, false, 0.0, null, null, config('app.timezone', 'UTC')];
+        }
         $timezone = config('app.timezone', 'UTC');
         $bookingTime = null;
         $deadline = null;
@@ -654,6 +743,10 @@ class OrderCancellationController extends Controller
             $deadline = $bookingTime->copy()->subHours($thresholdHours);
             
             $now = Carbon::now($timezone);
+
+            if ($now->gte($bookingTime) && !$portalSettings['can_cancel_past_booking']) {
+                return [false, false, 0.0, $bookingTime, $deadline, $timezone];
+            }
 
             if ($now->lt($deadline)) {
                 $canCancel = true;
@@ -679,15 +772,15 @@ class OrderCancellationController extends Controller
     /**
      * Create an issued Late Cancellation Fee invoice for an order or single service.
      */
-    protected function createLateFeeInvoice(Order $order, float $cancellationFee, float $feePercentage, ?OrderService $orderService = null): Invoice
+    public function createLateFeeInvoice(Order $order, float $cancellationFee, float $feePercentage, ?OrderService $orderService = null, string $label = 'Late Cancellation Fee'): Invoice
     {
         $province = $order->agent->headquarter_province ?? $order->property->province ?? 'ON';
         $taxInfo = (new InvoiceController)->getCanadaTaxRate($province);
         $taxAmount = round($cancellationFee * ($taxInfo['rate'] / 100), 2);
 
         $notes = $orderService
-            ? "Late Cancellation Fee - Service #{$orderService->service_id} (Order #{$order->id})"
-            : "Late Cancellation Fee - Order #{$order->id}";
+            ? "{$label} - Service #{$orderService->service_id} (Order #{$order->id})"
+            : "{$label} - Order #{$order->id}";
 
         $feeInvoice = Invoice::create([
             'organization_id' => $order->organization_id,
@@ -709,9 +802,9 @@ class OrderCancellationController extends Controller
         $serviceName = $orderService?->service?->name;
         $description = $orderService
             ? ($serviceName
-                ? "Late Cancellation Fee - {$serviceName} ({$feePercentage}% of service subtotal)"
-                : "Late Cancellation Fee ({$feePercentage}% of service subtotal)")
-            : "Late Cancellation Fee ({$feePercentage}% of subtotal)";
+                ? "{$label} - {$serviceName} ({$feePercentage}% of service subtotal)"
+                : "{$label} ({$feePercentage}% of service subtotal)")
+            : "{$label} ({$feePercentage}% of subtotal)";
 
         $feeInvoice->items()->create([
             'order_service_id' => $orderService?->id,
@@ -787,8 +880,15 @@ class OrderCancellationController extends Controller
             return 'Cancellation is no longer available for this booking.';
         }
 
+        if (!$isFree && $fee === 0.0) {
+            return 'This booking can be cancelled for free.';
+        }
+
         if ($isFree) {
-            $formattedDeadline = $deadline ? $deadline->format('F j, Y \a\t g:i A') : '';
+            if (!$deadline) {
+                return 'This booking can be cancelled for free.';
+            }
+            $formattedDeadline = $deadline->format('F j, Y \a\t g:i A');
             return "This booking can be cancelled for free before {$formattedDeadline}.";
         }
 

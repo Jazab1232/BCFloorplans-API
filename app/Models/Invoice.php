@@ -302,7 +302,7 @@ class Invoice extends Model
             ->whereIn('status', ['draft', 'issued'])
             ->get()
             ->filter(function($inv) {
-                return !str_contains($inv->notes ?? '', 'Service Invoice:');
+                return !$inv->isAppointmentFee() && !str_contains($inv->notes ?? '', 'Service Invoice:');
             })->isNotEmpty();
 
         $primaryInvoice = null;
@@ -1268,7 +1268,8 @@ class Invoice extends Model
          $invoices = static::where('order_id', $order->id)
              ->where('status', '!=', 'void')
              ->with(['items.orderService'])
-             ->get();
+             ->get()
+             ->reject(fn (Invoice $invoice) => $invoice->isAppointmentFee());
 
          // Check if the order itself or any main/consolidated invoice is refunded
          $isOrderRefunded = ($order->payment_status === 'REFUNDED') || $invoices->contains(function($inv) {
@@ -1677,6 +1678,30 @@ class Invoice extends Model
      * Synchronize consolidated and service-specific invoices with the current state of order services.
      * Useful when services are added, removed, or prices changed (e.g. square footage updates).
      */
+    public function isBlockedByCancellation(): bool
+    {
+        if (in_array(strtolower((string) $this->status), ['void', 'cancelled', 'canceled'], true)) {
+            return true;
+        }
+
+        if ($this->isAppointmentFee()) {
+            return false;
+        }
+
+        return $this->order?->order_status === 'Cancelled'
+            || $this->items->contains(fn ($item) => in_array(
+                strtolower((string) $item->orderService?->status),
+                ['cancelled', 'canceled'],
+                true
+            ));
+    }
+
+    public function isAppointmentFee(): bool
+    {
+        return str_starts_with($this->notes ?? '', 'Late Cancellation Fee')
+            || str_starts_with($this->notes ?? '', 'Late Reschedule Fee');
+    }
+
     public static function syncOrderInvoices(Order $order)
     {
         $order->load(['services.option', 'services.service', 'areas']);
@@ -1731,7 +1756,7 @@ class Invoice extends Model
 
         foreach ($activeInvoices as $invoice) {
             // Skip upgrade / difference invoices and late cancellation fee invoices
-            if (str_starts_with($invoice->notes ?? '', 'Upgrade for') || str_starts_with($invoice->notes ?? '', 'Late Cancellation Fee')) {
+            if (str_starts_with($invoice->notes ?? '', 'Upgrade for') || $invoice->isAppointmentFee()) {
                 continue;
             }
 
@@ -1806,6 +1831,12 @@ class Invoice extends Model
                         $hasChanged = true;
                     }
                 }
+                $removedExtras = $invoice->items()
+                    ->where('is_extra', true)
+                    ->whereNotNull('order_service_id')
+                    ->whereNotIn('order_service_id', $allOrderServiceIds)
+                    ->delete();
+                $hasChanged = $hasChanged || $removedExtras > 0;
 
                 // 3. Sync separate Other Area line items per floorplan (per-sqft) service on consolidated invoice
                 $invoice->load('items');

@@ -178,7 +178,7 @@ class StripeAgentWebhookController extends Controller
             ]);
 
             // Sync with our internal Invoice record if present
-            if ($invoiceRecord && $session->payment_status === "paid") {
+            if ($invoiceRecord && !$invoiceRecord->isBlockedByCancellation() && $session->payment_status === "paid") {
                 // Check if this payment was already processed (idempotency)
                 // If the payment record already existed and was paid, we might have already updated the invoice
                 $alreadyPaid = $payment->wasRecentlyCreated === false && $payment->status === 'succeeded' && $payment->paid_at !== null;
@@ -247,6 +247,18 @@ class StripeAgentWebhookController extends Controller
 
                 $reprocessOrder = null;
                 $targetReprocessFileIds = null;
+
+                $invoice = $payment?->invoice;
+                if ($invoice?->isBlockedByCancellation()) {
+                    Log::warning('Payment completed on a cancelled invoice and requires reconciliation', [
+                        'invoice_id' => $invoice->id,
+                        'payment_id' => $payment->id,
+                    ]);
+                    return;
+                }
+                if ($invoice?->isAppointmentFee()) {
+                    return;
+                }
 
                 DB::transaction(function () use (&$reprocessOrder, &$targetReprocessFileIds, $orderId, $amount, $paymentType, $serviceUuid, $payment) {
                     $order = Order::where('id', intval($orderId))

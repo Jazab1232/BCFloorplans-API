@@ -2864,7 +2864,7 @@ class TourController extends Controller
                         'payment_type' => 'full',
                     ];
 
-                    $session = $stripe->checkout->sessions->create([
+                    $checkoutPayload = [
                         'payment_method_types' => ['card'],
                         'line_items' => [[
                             'price_data' => [
@@ -2883,9 +2883,17 @@ class TourController extends Controller
                         'payment_intent_data' => [
                             'metadata' => $metadata,
                         ],
-                    ]);
+                    ];
 
-                    $checkoutUrl = $session->url;
+                    $checkoutUrl = DB::transaction(function () use ($order, $invoice, $stripe, $checkoutPayload) {
+                        $lockedOrder = Order::whereKey($order->id)->lockForUpdate()->first();
+                        $currentInvoice = $invoice->fresh();
+                        if (!$lockedOrder || $lockedOrder->order_status === 'Cancelled' || !$currentInvoice || $currentInvoice->isBlockedByCancellation()) {
+                            return null;
+                        }
+
+                        return $stripe->checkout->sessions->create($checkoutPayload)->url;
+                    });
                 } catch (\Throwable $stripeErr) {
                     Log::error('Failed to create Stripe checkout session in renewMatterPort: ' . $stripeErr->getMessage());
                 }

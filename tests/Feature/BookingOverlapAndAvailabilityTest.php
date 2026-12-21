@@ -181,6 +181,68 @@ class BookingOverlapAndAvailabilityTest extends TestCase
         ]);
     }
 
+    public function test_new_agent_can_book_the_same_listing_without_reassigning_it(): void
+    {
+        $oldOrder = Order::create([
+            'organization_id' => $this->org->id,
+            'property_id' => $this->property1->id,
+            'agent_id' => $this->agent->id,
+            'amount' => 250,
+            'order_status' => 'Completed',
+            'payment_status' => 'PAID',
+        ]);
+        $newAgent = Agent::create([
+            'organization_id' => $this->org->id,
+            'first_name' => 'New',
+            'last_name' => 'Agent',
+            'email' => 'new-agent@bcf-test.com',
+            'password' => bcrypt('password'),
+            'status' => true,
+        ]);
+
+        $response = $this->actingAs($newAgent, 'agent-api')->postJson('/api/orders', $this->makeOrderPayload([
+            'agent_id' => $newAgent->uuid,
+            'property_id' => null,
+            'booking_property' => [
+                'address' => $this->property1->address,
+                'city' => $this->property1->city,
+                'province' => 'BC',
+                'country' => 'CA',
+                'mls_number' => 'NEW-MLS',
+                'listing_price' => 810000,
+            ],
+        ]))->assertCreated();
+
+        $this->assertDatabaseHas('properties', [
+            'id' => $this->property1->id,
+            'agent_id' => $this->agent->id,
+            'mls_number' => 'NEW-MLS',
+        ]);
+        $this->assertDatabaseHas('orders', [
+            'uuid' => $response->json('data.uuid'),
+            'property_id' => $this->property1->id,
+            'agent_id' => $newAgent->id,
+        ]);
+        $this->assertDatabaseHas('orders', [
+            'id' => $oldOrder->id,
+            'agent_id' => $this->agent->id,
+            'order_status' => 'Completed',
+        ]);
+        $this->getJson("/api/properties/{$this->property1->uuid}")
+            ->assertOk()
+            ->assertJsonCount(1, 'data.orders')
+            ->assertJsonPath('data.orders.0.uuid', $response->json('data.uuid'));
+
+        $this->postJson("/api/orders/{$oldOrder->uuid}", ['order_status' => 'Processing'])
+            ->assertForbidden();
+
+        $this->actingAs($this->agent, 'agent-api')
+            ->getJson("/api/properties/{$this->property1->uuid}")
+            ->assertOk()
+            ->assertJsonCount(1, 'data.orders')
+            ->assertJsonPath('data.orders.0.uuid', $oldOrder->uuid);
+    }
+
     protected function makeOrderPayload(array $overrides = []): array
     {
         return array_merge([

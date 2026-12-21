@@ -210,7 +210,7 @@ class InvoiceController extends Controller
                 'order.property:id,address,city,province,postal_code',
                 'agent:id,uuid,first_name,last_name,email',
                 'items',
-                'items.orderService:id,uuid,service_id,amount',
+                'items.orderService:id,uuid,service_id,amount,status',
                 'items.orderService.service:id,name,category_id',
                 'items.orderService.service.category:id,name',
                 'payments:id,uuid,invoice_id,amount,status,paid_at,stripe_receipt_url,payment_method',
@@ -285,6 +285,9 @@ class InvoiceController extends Controller
             }
 
             $invoices = $query->orderByDesc('created_at')->get();
+            $invoices->each(fn (Invoice $invoice) => $invoice->setAttribute(
+                'blocked_by_cancellation', $invoice->isBlockedByCancellation()
+            ));
 
             return response()->json([
                 'success' => true,
@@ -304,7 +307,7 @@ class InvoiceController extends Controller
                 'order.property:id,address,suite,city,province,postal_code,country',
                 'agent:id,uuid,first_name,last_name,email',
                 'items',
-                'items.orderService:id,uuid,service_id,amount',
+                'items.orderService:id,uuid,service_id,amount,status',
                 'items.orderService.service:id,name,category_id',
                 'items.orderService.service.category:id,name',
                 'payments:id,uuid,invoice_id,amount,status,paid_at,stripe_receipt_url,payment_method',
@@ -319,7 +322,7 @@ class InvoiceController extends Controller
 
             return response()->json([
                 'success' => true,
-                'data'    => $invoice,
+                'data'    => $invoice->setAttribute('blocked_by_cancellation', $invoice->isBlockedByCancellation()),
             ]);
         } catch (\Throwable $e) {
             Log::error('InvoiceController@show error: ' . $e->getMessage());
@@ -664,6 +667,11 @@ class InvoiceController extends Controller
                 ->firstOrFail();
             $this->authorizeInvoiceAccess($invoice);
 
+            if ($invoice->isAppointmentFee() && !(auth()->user() instanceof \App\Models\User)) {
+                DB::rollBack();
+                return response()->json(['success' => false, 'message' => 'Admin access required to edit appointment fees.'], 403);
+            }
+
             if (in_array($invoice->status, ['paid', 'void', 'refunded']) && (float)$invoice->total > 0.0) {
                 return response()->json([
                     'success' => false,
@@ -925,6 +933,11 @@ class InvoiceController extends Controller
             $targetInvoice = Invoice::where('uuid', $uuid)->firstOrFail();
             $this->authorizeInvoiceAccess($targetInvoice);
 
+            if ($targetInvoice->isAppointmentFee()) {
+                DB::rollBack();
+                return response()->json(['success' => false, 'message' => 'Appointment fee invoices do not support service extras.'], 422);
+            }
+
             if (!in_array($targetInvoice->status, ['draft', 'issued'])) {
                 return response()->json(['success' => false, 'message' => "Cannot modify a {$targetInvoice->status} invoice."], 422);
             }
@@ -932,7 +945,8 @@ class InvoiceController extends Controller
             // Find all draft/issued invoices for this order to keep them in sync
             $invoices = Invoice::where('order_id', $targetInvoice->order_id)
                 ->whereIn('status', ['draft', 'issued'])
-                ->get();
+                ->get()
+                ->reject(fn (Invoice $invoice) => $invoice->isAppointmentFee());
 
             foreach ($invoices as $invoice) {
                 // Determine multiplier if it's a split invoice
@@ -1018,6 +1032,10 @@ class InvoiceController extends Controller
 
     public function void(string $uuid): JsonResponse
     {
+        if (!(auth()->user() instanceof \App\Models\User)) {
+            return response()->json(['success' => false, 'message' => 'Admin access required to void invoices.'], 403);
+        }
+
         try {
             $invoice = Invoice::where('uuid', $uuid)
                 ->when(is_numeric($uuid), fn($q) => $q->orWhere('id', (int)$uuid))
@@ -1127,6 +1145,10 @@ class InvoiceController extends Controller
 
     public function markPaid(Request $request, string $uuid): JsonResponse
     {
+        if (!($request->user() instanceof \App\Models\User)) {
+            return response()->json(['success' => false, 'message' => 'Admin access required to record payment.'], 403);
+        }
+
         $request->validate([
             'amount'         => 'required|numeric|min:0.01',
             'payment_method' => 'nullable|string',
@@ -1138,7 +1160,7 @@ class InvoiceController extends Controller
         try {
             $invoice = Invoice::where('uuid', $uuid)->with('items.orderService')->firstOrFail();
 
-            if (in_array($invoice->status, ['void', 'refunded'])) {
+            if ($invoice->isBlockedByCancellation() || $invoice->status === 'refunded') {
                 return response()->json(['success' => false, 'message' => "Cannot record payment for {$invoice->status} invoice."], 422);
             }
 
@@ -1239,6 +1261,10 @@ class InvoiceController extends Controller
 
     public function refund(Request $request, string $uuid): JsonResponse
     {
+        if (!($request->user() instanceof \App\Models\User)) {
+            return response()->json(['success' => false, 'message' => 'Admin access required to refund invoices.'], 403);
+        }
+
         $request->validate([
             'amount' => 'required_without:items|numeric|min:0.01',
             'notes' => 'nullable|string',

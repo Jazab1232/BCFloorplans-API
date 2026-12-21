@@ -90,6 +90,22 @@ class Property extends Model
         return $this->hasMany(Order::class);
     }
 
+    public static function findForBookingAddress(?int $organizationId, array $address): ?self
+    {
+        $query = static::where('organization_id', $organizationId);
+        foreach (['address', 'suite', 'city', 'province', 'country'] as $field) {
+            $value = strtolower(trim((string) ($address[$field] ?? '')));
+            $values = match (true) {
+                $field === 'country' && in_array($value, ['ca', 'canada'], true) => ['ca', 'canada'],
+                $field === 'province' && in_array($value, ['bc', 'british columbia'], true) => ['bc', 'british columbia'],
+                default => [$value],
+            };
+            $query->whereIn(\Illuminate\Support\Facades\DB::raw("LOWER(TRIM(COALESCE({$field}, '')))"), $values);
+        }
+
+        return $query->orderBy('id')->lockForUpdate()->first();
+    }
+
     public function scopeForAgent($query, Agent $agent)
     {
         $email = strtolower(trim((string) $agent->email));

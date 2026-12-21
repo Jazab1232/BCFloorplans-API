@@ -36,6 +36,16 @@ class AgentPaymentController extends Controller
             'url' => 'nullable|string'
         ]);
 
+        return DB::transaction(fn () => $this->createCheckoutForLockedOrder($request));
+    }
+
+    private function createCheckoutForLockedOrder(Request $request)
+    {
+        $order = Order::with('services')->lockForUpdate()->find($request->order_id);
+        if (!$order) {
+            return response()->json(['success' => false, 'message' => 'This order cannot be paid.'], 422);
+        }
+
         $amount = number_format((float)$request->amount, 2, '.', '');
         $currency = $request->currency ?? 'usd';
         $serviceId = $request->service_id;
@@ -47,7 +57,12 @@ class AgentPaymentController extends Controller
 
         // If an invoice is associated, ensure we never charge more than the remaining unpaid balance
         if ($invoiceUuid) {
-            $invoiceRecord = \App\Models\Invoice::withoutGlobalScopes()->where('uuid', $invoiceUuid)->first();
+            $invoiceRecord = \App\Models\Invoice::withoutGlobalScopes()
+                ->with('items.orderService')
+                ->where('uuid', $invoiceUuid)->first();
+            if (!$invoiceRecord || (int) $invoiceRecord->order_id !== (int) $request->order_id || $invoiceRecord->isBlockedByCancellation()) {
+                return response()->json(['success' => false, 'message' => 'This invoice cannot be paid.'], 422);
+            }
             if ($invoiceRecord) {
                 $invTotal = (float)$invoiceRecord->total;
                 $invPaid = (float)$invoiceRecord->paid_amount;
@@ -90,7 +105,15 @@ class AgentPaymentController extends Controller
         }
 
         // BYO Stripe: resolve the organization from the order so we use the correct Stripe account
-        $order = Order::with('services')->find($request->order_id);
+        if (!$invoiceUuid && $order->order_status === 'Cancelled') {
+            return response()->json(['success' => false, 'message' => 'This order cannot be paid.'], 422);
+        }
+        if ($serviceId && (!$invoiceUuid || !$invoiceRecord->isAppointmentFee())) {
+            $service = $order->services->firstWhere('uuid', $serviceId);
+            if (!$service || in_array(strtolower((string) $service->status), ['cancelled', 'canceled'], true)) {
+                return response()->json(['success' => false, 'message' => 'This service cannot be paid.'], 422);
+            }
+        }
         $authenticatedUser = auth()->user();
 
         // Enforce media readiness and agent media selection before allowing Agent payment
@@ -98,7 +121,7 @@ class AgentPaymentController extends Controller
             || $authenticatedUser instanceof \App\Models\SubAccount
             || $paymentMode === 'self';
 
-        if ($order && $isAgentPayer) {
+        if ($isAgentPayer && (!$invoiceUuid || !$invoiceRecord->isAppointmentFee())) {
             $tour = $order->tours()->first() ?? \App\Models\Tour::where('order_id', $order->id)->first();
             $invoiceOrderServiceIds = isset($invoiceRecord) && $invoiceRecord
                 ? $invoiceRecord->items()->pluck('order_service_id')->filter()->unique()->values()->toArray()
@@ -581,7 +604,7 @@ class AgentPaymentController extends Controller
                 if ($invoiceId && $session->payment_status === 'paid') {
                     $invoiceRecord = \App\Models\Invoice::withoutGlobalScopes()->find($invoiceId);
 
-                    if ($invoiceRecord) {
+                    if ($invoiceRecord && !$invoiceRecord->isBlockedByCancellation()) {
                         $newPaid = (float)$invoiceRecord->paid_amount + $amount;
                         $isFullyPaid = $newPaid >= (float)$invoiceRecord->total;
 

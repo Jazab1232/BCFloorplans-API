@@ -156,7 +156,22 @@ class OrderController extends Controller
     public function show($uuid): JsonResponse
     {
         try {
-            $order = Order::with(['agent', 'property', 'package', 'areas', 'services.service', 'services.option', 'services.featureSheet.printRequests', 'slots.vendor.workHours', 'slots.vendor.company', 'slots.vendor.addresses', 'totals', 'logs', 'organization.domains'])->where('uuid', $uuid)->first();
+            $query = Order::with(['agent', 'property', 'package', 'areas', 'services.service', 'services.option', 'services.featureSheet.printRequests', 'slots.vendor.workHours', 'slots.vendor.company', 'slots.vendor.addresses', 'totals', 'logs', 'organization.domains'])->where('uuid', $uuid);
+            $user = auth()->user();
+            if ($user instanceof Agent) {
+                $query->forAgent($user);
+            } elseif ($user instanceof \App\Models\SubAccount) {
+                $query->where(function ($orders) use ($user) {
+                    $orders->where('co_agents', 'like', '%' . $user->uuid . '%');
+                    if (filled($user->primary_email)) {
+                        $orders->orWhere('co_agents', 'like', '%' . $user->primary_email . '%');
+                    }
+                    if ($user->canViewAllAgentOrders() && $user->agent_id) {
+                        $orders->orWhere('agent_id', $user->agent_id);
+                    }
+                });
+            }
+            $order = $query->first();
 
             if (!$order) {
                 return response()->json([
@@ -235,7 +250,28 @@ class OrderController extends Controller
 
         $validator = Validator::make($request->all(), [
             'agent_id' => 'required|exists:agents,uuid',
-            'property_id' => 'required|exists:properties,uuid',
+            'property_id' => 'required_without:booking_property.address|nullable|exists:properties,uuid',
+            'booking_property' => 'sometimes|array:address,suite,city,province,country,postal_code,listing_price,mls_number,bedrooms,bathrooms,description,square_footage,lot_size,year_constructed,parking_spots,property_type,property_status,heading,latitude,longitude',
+            'booking_property.address' => 'required_without:property_id|nullable|string|max:255',
+            'booking_property.suite' => 'nullable|string|max:50',
+            'booking_property.city' => 'required_without:property_id|nullable|string|max:100',
+            'booking_property.province' => 'required_without:property_id|nullable|string|max:50',
+            'booking_property.country' => 'required_without:property_id|nullable|string|max:50',
+            'booking_property.postal_code' => 'nullable|string|max:20',
+            'booking_property.listing_price' => 'nullable|numeric|min:0',
+            'booking_property.mls_number' => 'nullable|string|max:100',
+            'booking_property.bedrooms' => 'nullable|numeric|min:0',
+            'booking_property.bathrooms' => 'nullable|numeric|min:0',
+            'booking_property.description' => 'nullable|string',
+            'booking_property.square_footage' => 'nullable|integer|min:0',
+            'booking_property.lot_size' => 'nullable|string|max:100',
+            'booking_property.year_constructed' => 'nullable|integer|min:0',
+            'booking_property.parking_spots' => 'nullable|integer|min:0',
+            'booking_property.property_type' => 'nullable|string|max:100',
+            'booking_property.property_status' => 'nullable|string|max:100',
+            'booking_property.heading' => 'nullable|string|max:255',
+            'booking_property.latitude' => 'nullable|numeric|between:-90,90',
+            'booking_property.longitude' => 'nullable|numeric|between:-180,180',
             'amount' => 'required|numeric',
             'order_status' => 'in:Processing,In Progress,Cancelled,Pending,Completed,On Hold',
             'payment_status' => 'in:PAID,UNPAID,PARTIAL',
@@ -295,7 +331,33 @@ class OrderController extends Controller
             ], 422);
         }
 
-        $isAdmin = auth()->user() instanceof \App\Models\User;
+        $user = $request->user();
+        $isAdmin = $user instanceof \App\Models\User;
+        $agent = Agent::where('uuid', $request->agent_id)->first();
+        if (!$agent || (!$isAdmin
+            && !($user instanceof Agent && $user->id === $agent->id)
+            && !($user instanceof \App\Models\SubAccount && $user->agent_id === $agent->id))) {
+            return response()->json(['success' => false, 'message' => 'You cannot book for this agent.'], 403);
+        }
+
+        $propertyInput = $validator->validated()['booking_property'] ?? [];
+        $propertyQuery = Property::withoutGlobalScope('organization')->where(function ($query) use ($agent) {
+            $query->where('organization_id', $agent->organization_id);
+            if ($agent->organization_id !== null) {
+                $query->orWhere(function ($legacy) use ($agent) {
+                    $legacy->whereNull('organization_id')->where(function ($owned) use ($agent) {
+                        $owned->where('agent_id', $agent->id)
+                            ->orWhereHas('orders', fn ($orders) => $orders->where('agent_id', $agent->id));
+                    });
+                });
+            }
+        });
+        $property = $request->filled('property_id')
+            ? (clone $propertyQuery)->where('uuid', $request->property_id)->first()
+            : null;
+        if ($request->filled('property_id') && !$property) {
+            return response()->json(['success' => false, 'message' => 'Listing is unavailable for this booking.'], 422);
+        }
 
         // Validate slots against vendor Google Calendar appointments
         if ($request->filled('slots') && is_array($request->slots)) {
@@ -314,8 +376,7 @@ class OrderController extends Controller
                         continue;
                     }
 
-                    $property = Property::where('uuid', $request->property_id)->first();
-                    $province = $property?->province ?? $property?->state ?? 'AB';
+                    $province = $property?->province ?? $property?->state ?? $propertyInput['province'] ?? 'AB';
                     $propertyTz = GoogleCalendarService::resolveTimezoneFromProvince(
                         $province,
                         $slotVendor->workHours?->timezone ?? 'America/Vancouver'
@@ -372,8 +433,28 @@ class OrderController extends Controller
 
             $data = $validator->validated();
             
-            $agent = Agent::where('uuid', $request->agent_id)->first();
-            $property = Property::where('uuid', $request->property_id)->first();
+            unset($data['booking_property']);
+            if ($property) {
+                $property = $propertyQuery->whereKey($property->id)->lockForUpdate()->firstOrFail();
+            } else {
+                // Serialize new-address matching for bookings within the organization.
+                \App\Models\Organization::whereKey($agent->organization_id)->lockForUpdate()->first();
+                $property = Property::findForBookingAddress($agent->organization_id, $propertyInput);
+            }
+
+            if ($property) {
+                $property->fill(\Illuminate\Support\Arr::only($propertyInput, [
+                    'listing_price', 'mls_number', 'bedrooms', 'bathrooms', 'description',
+                ]));
+                if ($property->isDirty()) {
+                    $property->save();
+                }
+            } else {
+                $property = Property::create($propertyInput + [
+                    'organization_id' => $agent->organization_id,
+                    'agent_id' => $agent->id,
+                ]);
+            }
 
             $data['agent_id'] = $agent->id;
             $data['property_id'] = $property->id;
@@ -386,7 +467,7 @@ class OrderController extends Controller
                     $agent,
                     $property->address ?? null
                 );
-                if ($property) {
+                if ((int) $property->agent_id === (int) $agent->id) {
                     $existingPropertyCoAgents = $property->co_agents ?? [];
                     $propertyCoAgentEmails = array_unique(array_filter(array_merge(
                         is_array($existingPropertyCoAgents) ? $existingPropertyCoAgents : [],
@@ -966,6 +1047,7 @@ class OrderController extends Controller
         'property_id' => 'sometimes|exists:properties,uuid',
         'amount' => 'sometimes|numeric',
         'order_status' => 'sometimes|in:Processing,In Progress,Cancelled,Pending,Completed,On Hold',
+        'accepted_reschedule_fee_cents' => 'sometimes|integer|min:0',
         'payment_status' => 'sometimes|in:PAID,UNPAID,PARTIAL',
         'lock_materials' => 'nullable|boolean',
         'co_agents' => 'nullable|array',
@@ -1060,6 +1142,61 @@ class OrderController extends Controller
                 'data' => null,
                 'message' => 'Unauthorized to modify this order',
             ], 403);
+        }
+
+        if (!($authUser instanceof \App\Models\User) && $request->filled('agent_id')
+            && $request->input('agent_id') !== $order->agent?->uuid) {
+            DB::rollBack();
+            return response()->json(['success' => false, 'message' => 'Only admins can change the agent on an order.'], 403);
+        }
+
+        if ($request->input('order_status') === 'Cancelled' || $order->order_status === 'Cancelled') {
+            DB::rollBack();
+            return response()->json([
+                'success' => false,
+                'message' => 'Use Cancel Order to cancel an order. Cancelled orders cannot be edited.',
+            ], 422);
+        }
+
+        $rescheduleFee = 0.0;
+        $reschedulePercentage = 0.0;
+        if (($authUser instanceof \App\Models\Agent || $authUser instanceof \App\Models\SubAccount) && $request->filled('services')) {
+            $retainedServiceUuids = array_column($request->services, 'uuid');
+            if ($order->services->contains(fn ($service) => $service->status !== 'cancelled'
+                && !in_array($service->uuid, $retainedServiceUuids, true))) {
+                DB::rollBack();
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Use Cancel Service to take a booked service off the order.',
+                ], 422);
+            }
+        }
+
+        if (($authUser instanceof \App\Models\Agent || $authUser instanceof \App\Models\SubAccount) && is_array($request->input('slots'))) {
+            $scheduledServiceUuids = array_column($request->slots, 'service_id');
+            if ($order->slots->contains(fn ($slot) => $slot->status !== 'cancelled' && $slot->service
+                && !in_array($slot->service->uuid, $scheduledServiceUuids, true))) {
+                DB::rollBack();
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Use Cancel Service to remove an existing appointment.',
+                ], 422);
+            }
+
+            [$rescheduleFee, $reschedulePercentage, $rescheduleError] = $this->quoteRescheduleFee($order, $request->slots);
+            if ($rescheduleError !== null) {
+                DB::rollBack();
+                return response()->json(['success' => false, 'message' => $rescheduleError], 422);
+            }
+            $feeCents = (int) round($rescheduleFee * 100);
+            if ($feeCents > 0 && (int) $request->input('accepted_reschedule_fee_cents', 0) !== $feeCents) {
+                DB::rollBack();
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Confirm the late rescheduling fee before changing the appointment.',
+                    'reschedule_fee_cents' => $feeCents,
+                ], 409);
+            }
         }
 
         // Track all changes for notifications
@@ -1211,6 +1348,7 @@ class OrderController extends Controller
                 $isAdminUpdate = auth()->user() instanceof \App\Models\User;
                 $slotValidationError = $this->validateSlotTimeAndAvailability($request->slots, $order->id, $isAdminUpdate, $order->property);
                 if ($slotValidationError) {
+                    DB::rollBack();
                     return $slotValidationError;
                 }
 
@@ -1221,6 +1359,7 @@ class OrderController extends Controller
                     $request->input('longitude') ? (float)$request->input('longitude') : null
                 );
                 if ($twilightError) {
+                    DB::rollBack();
                     return $twilightError;
                 }
 
@@ -1250,6 +1389,7 @@ class OrderController extends Controller
                             [$isValid, $nextAvailableTime] = $this->validateConsecutiveBooking($slotVendor, $date, $groupSlots, $order->id);
                             
                             if (!$isValid) {
+                                DB::rollBack();
                                 return response()->json([
                                     'success' => false,
                                     'message' => "Vendor {$slotVendor->first_name} requires consecutive booking. Next available slot starts at {$nextAvailableTime}.",
@@ -1390,6 +1530,12 @@ class OrderController extends Controller
         // Always sync invoices to reflect any additions/removals/price changes if update_invoice is enabled
         if ($updateInvoice) {
             Invoice::syncOrderInvoices($order);
+        }
+
+        if ($rescheduleFee > 0) {
+            app(OrderCancellationController::class)->createLateFeeInvoice(
+                $order, $rescheduleFee, $reschedulePercentage, null, 'Late Reschedule Fee'
+            );
         }
 
         // Create notification only if there are meaningful changes
@@ -1752,6 +1898,9 @@ private function processServices($order, array $incomingServices): array
         // EXISTING SERVICE - Update only if changed
         if (!empty($incoming['uuid']) && $existingServices->has($incoming['uuid'])) {
             $existing = $existingServices[$incoming['uuid']];
+            if ($existing->status === 'cancelled') {
+                continue;
+            }
             $processedUuids[] = $incoming['uuid'];
 
             // Compare only the fields that matter
@@ -1867,7 +2016,7 @@ private function processServices($order, array $incomingServices): array
 
     // REMOVED SERVICES - Delete services not in incoming request
     foreach ($existingServices as $existing) {
-        if (!in_array($existing->uuid, $processedUuids)) {
+        if ($existing->status !== 'cancelled' && !in_array($existing->uuid, $processedUuids)) {
             $serviceName = Service::find($existing->service_id)->name ?? 'Unknown Service';
             $changes['services_removed'][] = [
                 'service_name' => $serviceName,
@@ -2051,6 +2200,59 @@ private function processServices($order, array $incomingServices): array
 //         'vendor_uuids' => array_unique($vendorUuids),
 //     ];
 // }
+private function quoteRescheduleFee(Order $order, array $incomingSlots): array
+{
+    try {
+        $settings = app(\App\Services\SettingsService::class)->get($order->organization?->uuid, 'portal_settings');
+    } catch (\App\Exceptions\SettingNotFoundException) {
+        $settings = [];
+    }
+    $percentage = (float) ($settings['cancellation_fee_percentage'] ?? 25);
+    $hours = (int) ($settings['cancellation_threshold_hours'] ?? 24);
+    $chargedServiceIds = [];
+
+    foreach ($order->slots as $slot) {
+        if ($slot->status === 'cancelled' || !$slot->service) {
+            continue;
+        }
+
+        $matchingSlots = collect($incomingSlots)->where('service_id', $slot->service->uuid);
+        $sameSlot = $matchingSlots->firstWhere('uuid', $slot->uuid);
+        if ($sameSlot) {
+            $matchingSlots = collect([$sameSlot]);
+        }
+        if ($matchingSlots->isEmpty() || $matchingSlots->contains(fn ($incoming) =>
+            Carbon::parse($incoming['date'])->toDateString() === Carbon::parse($slot->date)->toDateString()
+            && Carbon::parse($incoming['start_time'])->format('H:i') === Carbon::parse($slot->start_time)->format('H:i')
+        )) {
+            continue;
+        }
+
+        $province = $order->property?->state ?? $order->property?->province ?? 'BC';
+        $timezone = \App\Services\GoogleCalendarService::resolveTimezoneFromProvince(
+            $province, $slot->vendor?->timezone ?? $slot->vendor?->workHours?->timezone ?? 'America/Vancouver'
+        );
+        $start = Carbon::parse(Carbon::parse($slot->date)->toDateString() . ' ' . $slot->start_time, $timezone);
+        $now = Carbon::now($timezone);
+        if ($now->gte($start) || $order->services->contains(
+            fn ($service) => $service->service_id === $slot->service_id && $service->is_completed
+        )) {
+            return [0.0, $percentage, 'Past or completed appointments require an administrator to reschedule.'];
+        }
+
+        if ($now->gte($start->copy()->subHours($hours))) {
+            $chargedServiceIds[] = $slot->service_id;
+        }
+    }
+
+    $subtotal = $order->services
+        ->whereIn('service_id', $chargedServiceIds)
+        ->filter(fn ($service) => $service->status !== 'cancelled' && !$service->is_completed)
+        ->sum('amount');
+
+    return [round($subtotal * $percentage / 100, 2), $percentage, null];
+}
+
 private function processSlots($order, array $incomingSlots): array
 {
     $changes = [
@@ -2167,6 +2369,9 @@ private function processSlots($order, array $incomingSlots): array
         // EXISTING SLOT - Update only if changed
         if (!empty($incoming['uuid']) && $existingSlots->has($incoming['uuid'])) {
             $existing = $existingSlots[$incoming['uuid']];
+            if ($existing->status === 'cancelled') {
+                continue;
+            }
             $processedUuids[] = $incoming['uuid'];
 
             $payload['schedule_override'] = $isAdmin
@@ -2284,7 +2489,7 @@ private function processSlots($order, array $incomingSlots): array
 
     // REMOVED SLOTS
     foreach ($existingSlots as $existing) {
-        if (!in_array($existing->uuid, $processedUuids)) {
+        if ($existing->status !== 'cancelled' && !in_array($existing->uuid, $processedUuids)) {
             $serviceName = $existing->service?->name ?? (Service::find($existing->service_id)->name ?? 'Unknown');
             $vendorName = $existing->vendor ? trim($existing->vendor->first_name . ' ' . $existing->vendor->last_name) : (Vendor::find($existing->vendor_id)->name ?? 'Unknown');
             

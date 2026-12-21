@@ -23,6 +23,7 @@ class PropertyController extends Controller
     public function index(Request $request): JsonResponse
     {
         try {
+            $user = $request->user();
             $properties = Property::select([
                 'id', 'uuid', 'listing_price', 'bedrooms', 'bathrooms', 'square_footage', 
                 'year_constructed', 'parking_spots', 'property_type', 'property_status', 
@@ -33,10 +34,12 @@ class PropertyController extends Controller
                 'agent' => function($query) {
                     $query->select('id', 'uuid', 'first_name', 'last_name', 'company_name', 'email', 'status', 'primary_phone');
                 },
-                'orders' => function($query) {
+                'orders' => function($query) use ($user) {
+                    $this->limitOrdersForListingViewer($query, $user);
                     $query->select('id', 'uuid', 'property_id', 'agent_id', 'amount', 'paid_amount', 'payment_status', 'order_status', 'created_at', 'co_agents', 'release_media_before_payment')
                           ->orderBy('created_at', 'desc');
                 },
+                'orders.agent:id,uuid',
                 'orders.invoices' => function($query) {
                     $query->select('id', 'order_id', 'status', 'total', 'paid_amount', 'refunded_amount');
                 },
@@ -53,7 +56,6 @@ class PropertyController extends Controller
                 'organization.domains'
             ]);
 
-            $user = auth()->user();
             if ($user instanceof \App\Models\Agent) {
                 $agent = Agent::where('uuid', $user->uuid)->firstOrFail();
                 $properties->forAgent($agent);
@@ -110,7 +112,12 @@ class PropertyController extends Controller
 
             if ($request->filled('status') && $request->input('status') !== 'all') {
                 $status = $request->input('status');
-                if ($status === 'Cancelled') {
+                if ($status === 'Active') {
+                    $properties->where(function ($query) {
+                        $query->whereDoesntHave('orders')
+                            ->orWhereHas('orders', fn ($orders) => $orders->where('order_status', '!=', 'Cancelled'));
+                    });
+                } else if ($status === 'Cancelled') {
                     $properties->whereHas('orders', function ($oq) {
                         $oq->where('order_status', 'Cancelled');
                     });
@@ -417,7 +424,19 @@ class PropertyController extends Controller
     public function show($uuid): JsonResponse
     {
         try {
-            $property = Property::with(['agent', 'orders.services.service', 'orders.services.option','orders.tours.files'])->where('uuid', $uuid)->firstOrFail();
+            $user = auth()->user();
+            $query = Property::with([
+                'agent',
+                'orders' => fn ($orders) => $this->limitOrdersForListingViewer($orders, $user),
+                'orders.agent:id,uuid',
+                'orders.services.service',
+                'orders.services.option',
+                'orders.tours.files',
+            ])->where('uuid', $uuid);
+            if ($user instanceof Agent) {
+                $query->forAgent($user);
+            }
+            $property = $query->firstOrFail();
             return response()->json([
                 'status' => true,
                 'message' => 'Property retrieved successfully',
@@ -435,6 +454,23 @@ class PropertyController extends Controller
                 'message' => 'Failed to retrieve property',
                 'error' => config('app.env') === 'production' ? null : $e->getMessage()
             ], 500);
+        }
+    }
+
+    private function limitOrdersForListingViewer($orders, $user): void
+    {
+        if ($user instanceof Agent) {
+            $orders->forAgent($user);
+        } elseif ($user instanceof \App\Models\SubAccount) {
+            $orders->where(function ($query) use ($user) {
+                $query->where('co_agents', 'like', '%' . $user->uuid . '%');
+                if (filled($user->primary_email)) {
+                    $query->orWhere('co_agents', 'like', '%' . $user->primary_email . '%');
+                }
+                if ($user->canViewAllAgentOrders() && $user->agent_id) {
+                    $query->orWhere('agent_id', $user->agent_id);
+                }
+            });
         }
     }
 
@@ -748,9 +784,13 @@ class PropertyController extends Controller
     public function orderUpdateProperty(Request $request, $uuid): JsonResponse
     {
         try {
-            $property = Property::where('uuid', $uuid)->firstOrFail();
+            $user = $request->user();
+            $query = Property::where('uuid', $uuid);
+            if ($user instanceof Agent) {
+                $query->forAgent($user);
+            }
+            $property = $query->firstOrFail();
 
-            $user = auth()->user();
             if ($user instanceof \App\Models\Vendor) {
                 $vendorId = $user->id;
                 $hasSlot = $property->orders()->whereHas('slots', function ($query) use ($vendorId) {
@@ -836,10 +876,7 @@ class PropertyController extends Controller
             }
 
             $data = $validator->validated();
-            if (!empty($data['agent_id']) && $data['agent_id'] != "") {
-                $agent = Agent::where('uuid', $data['agent_id'])->firstOrFail();
-                $data['agent_id'] = $agent->id;
-            }
+            unset($data['agent_id']);
 
             if ($duplicateResponse = $this->checkDuplicateOnUpdate($property, $data)) {
                 return $duplicateResponse;

@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Organization;
 use App\Models\Order;
+use App\Models\OrderService;
 use App\Models\OrderSlot;
 use App\Models\Agent;
 use App\Models\Vendor;
@@ -316,6 +317,122 @@ class OrderCancellationTest extends TestCase
     /**
      * Test single service cancellation execution under free window.
      */
+    public function test_cancel_service_without_calendar_slot()
+    {
+        $service = \App\Models\Service::create(['name' => 'Test Print Service']);
+        $orderService = OrderService::create([
+            'order_id' => $this->order->id,
+            'service_id' => $service->id,
+            'amount' => 200.00,
+        ]);
+
+        $this->actingAs($this->agent, 'api')
+            ->postJson("/api/orders/{$this->order->uuid}/cancel-service/{$orderService->uuid}")
+            ->assertOk()
+            ->assertJsonPath('success', true);
+
+        $this->assertDatabaseHas('order_services', [
+            'id' => $orderService->id,
+            'status' => 'cancelled',
+        ]);
+    }
+
+    public function test_agent_must_accept_a_late_reschedule_fee_before_slot_changes()
+    {
+        $service = \App\Models\Service::create(['name' => 'Test Photo Service']);
+        OrderService::create([
+            'order_id' => $this->order->id,
+            'service_id' => $service->id,
+            'amount' => 200.00,
+        ]);
+        app(\App\Services\SettingsService::class)->set($this->organization->uuid, 'portal_settings', [
+            'cancellation_threshold_hours' => 24,
+            'cancellation_fee_percentage' => 25,
+        ], null);
+
+        $start = Carbon::now('America/Toronto')->addHours(3);
+        $slot = OrderSlot::create([
+            'order_id' => $this->order->id,
+            'service_id' => $service->id,
+            'vendor_id' => $this->vendor->id,
+            'date' => $start->toDateString(),
+            'start_time' => $start->toTimeString(),
+            'end_time' => $start->copy()->addHour()->toTimeString(),
+        ]);
+
+        $this->actingAs($this->agent, 'agent-api')
+            ->postJson("/api/orders/{$this->order->uuid}", ['slots' => [[
+                'uuid' => $slot->uuid,
+                'service_id' => $service->uuid,
+                'vendor_id' => $this->vendor->uuid,
+                'date' => $start->copy()->addDays(2)->toDateString(),
+                'start_time' => $start->toTimeString(),
+                'end_time' => $start->copy()->addHour()->toTimeString(),
+            ]]])
+            ->assertConflict()
+            ->assertJsonPath('reschedule_fee_cents', 5000);
+
+        $this->assertDatabaseHas('order_slots', ['id' => $slot->id, 'date' => $start->toDateString()]);
+        $this->assertDatabaseMissing('invoices', [
+            'order_id' => $this->order->id,
+            'notes' => "Late Reschedule Fee - Order #{$this->order->id}",
+        ]);
+    }
+
+    public function test_checkout_rejects_an_issued_invoice_for_a_cancelled_service()
+    {
+        $service = \App\Models\Service::create(['name' => 'Cancelled Print Service']);
+        $orderService = OrderService::create([
+            'order_id' => $this->order->id,
+            'service_id' => $service->id,
+            'amount' => 100.00,
+            'status' => 'cancelled',
+        ]);
+        $invoice = Invoice::create([
+            'organization_id' => $this->organization->id,
+            'order_id' => $this->order->id,
+            'agent_id' => $this->agent->id,
+            'status' => 'issued',
+            'subtotal' => 100.00,
+            'total' => 100.00,
+            'currency' => 'cad',
+            'notes' => 'Service Invoice: Cancelled Print Service',
+        ]);
+        $invoice->items()->create([
+            'order_service_id' => $orderService->id,
+            'description' => 'Cancelled Print Service',
+            'quantity' => 1,
+            'unit_price' => 100.00,
+            'amount' => 100.00,
+        ]);
+
+        $this->actingAs($this->agent, 'agent-api')
+            ->postJson('/api/agent/pay/create-session', [
+                'agent_uuid' => $this->agent->uuid,
+                'amount' => 100.00,
+                'currency' => 'cad',
+                'order_id' => $this->order->id,
+                'invoice_uuid' => $invoice->uuid,
+            ])
+            ->assertUnprocessable()
+            ->assertJsonPath('message', 'This invoice cannot be paid.');
+    }
+
+    public function test_cancellation_waits_until_stripe_checkout_links_are_closed()
+    {
+        $this->mock(\App\Services\StripeCheckoutCancellationService::class)
+            ->shouldReceive('expireOpenSessions')
+            ->once()
+            ->withArgs(fn ($order, $service) => $order->is($this->order) && $service === null)
+            ->andThrow(new \RuntimeException('Stripe is temporarily unavailable'));
+
+        $this->actingAs($this->agent, 'agent-api')
+            ->postJson("/api/orders/{$this->order->uuid}/cancel")
+            ->assertStatus(503);
+
+        $this->assertSame('Pending', $this->order->fresh()->order_status);
+    }
+
     public function test_cancel_service_free()
     {
         $service = \App\Models\Service::create([
@@ -343,9 +460,8 @@ class OrderCancellationTest extends TestCase
 
         $response->assertStatus(200);
 
-        // Assert database records deleted
-        $this->assertDatabaseMissing('order_services', ['id' => $orderService->id]);
-        $this->assertDatabaseMissing('order_slots', ['id' => $slot->id]);
+        $this->assertDatabaseHas('order_services', ['id' => $orderService->id, 'status' => 'cancelled']);
+        $this->assertDatabaseHas('order_slots', ['id' => $slot->id, 'status' => 'cancelled']);
 
         // Assert order amount decreased
         $this->assertEquals(300.00, (float)$this->order->fresh()->amount); // 500.00 - 200.00
