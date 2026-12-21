@@ -1183,7 +1183,7 @@ class OrderController extends Controller
                 ], 422);
             }
 
-            [$rescheduleFee, $reschedulePercentage, $rescheduleError] = $this->quoteRescheduleFee($order, $request->slots);
+            [$rescheduleFee, $reschedulePercentage, $rescheduleError, $rescheduledServices, $rescheduleThresholdHours] = $this->quoteRescheduleFee($order, $request->slots);
             if ($rescheduleError !== null) {
                 DB::rollBack();
                 return response()->json(['success' => false, 'message' => $rescheduleError], 422);
@@ -1195,6 +1195,9 @@ class OrderController extends Controller
                     'success' => false,
                     'message' => 'Confirm the late rescheduling fee before changing the appointment.',
                     'reschedule_fee_cents' => $feeCents,
+                    'reschedule_fee_percentage' => $reschedulePercentage,
+                    'reschedule_threshold_hours' => $rescheduleThresholdHours,
+                    'rescheduled_services' => $rescheduledServices,
                 ], 409);
             }
         }
@@ -1532,10 +1535,42 @@ class OrderController extends Controller
             Invoice::syncOrderInvoices($order);
         }
 
+        // Recompute order payment_status when services change (unless explicitly set in the request),
+        // so replacing/adding an unpaid service does not leave a stale 'PAID' status on the order.
+        if (
+            !$request->filled('payment_status') &&
+            (!empty($changes['services_added']) || !empty($changes['services_removed']) || !empty($changes['services_modified']))
+        ) {
+            $activeServices = $order->services()->where(function ($q) {
+                $q->whereNull('status')->orWhere('status', '!=', 'cancelled');
+            })->get();
+
+            if ($activeServices->isNotEmpty() && strtoupper((string) $order->payment_status) !== 'REFUNDED') {
+                $paidCount = $activeServices->filter(fn ($s) => strtoupper((string) $s->payment_status) === 'PAID')->count();
+                $totalCount = $activeServices->count();
+
+                $derivedPaymentStatus = match (true) {
+                    $paidCount === 0 => 'UNPAID',
+                    $paidCount >= $totalCount => 'PAID',
+                    default => 'PARTIAL',
+                };
+
+                if ($order->payment_status !== $derivedPaymentStatus) {
+                    $order->update(['payment_status' => $derivedPaymentStatus]);
+                }
+            }
+        }
+
         if ($rescheduleFee > 0) {
-            app(OrderCancellationController::class)->createLateFeeInvoice(
-                $order, $rescheduleFee, $reschedulePercentage, null, 'Late Reschedule Fee'
-            );
+            if (!empty($rescheduledServices)) {
+                app(OrderCancellationController::class)->createLateRescheduleFeeInvoice(
+                    $order, $rescheduledServices, $reschedulePercentage
+                );
+            } else {
+                app(OrderCancellationController::class)->createLateFeeInvoice(
+                    $order, $rescheduleFee, $reschedulePercentage, null, 'Late Reschedule Fee'
+                );
+            }
         }
 
         // Create notification only if there are meaningful changes
@@ -1651,6 +1686,7 @@ class OrderController extends Controller
                     'allowed_roles' => $allowedRoles,
                     'data' => [
                         'changes_summary' => $changesSummary,
+                        'email_changes' => $emailChanges,
                     ]
                 ]);
             } catch (\Exception $e) {
@@ -2210,6 +2246,7 @@ private function quoteRescheduleFee(Order $order, array $incomingSlots): array
     $percentage = (float) ($settings['cancellation_fee_percentage'] ?? 25);
     $hours = (int) ($settings['cancellation_threshold_hours'] ?? 24);
     $chargedServiceIds = [];
+    $slotChangesByServiceId = [];
 
     foreach ($order->slots as $slot) {
         if ($slot->status === 'cancelled' || !$slot->service) {
@@ -2237,20 +2274,43 @@ private function quoteRescheduleFee(Order $order, array $incomingSlots): array
         if ($now->gte($start) || $order->services->contains(
             fn ($service) => $service->service_id === $slot->service_id && $service->is_completed
         )) {
-            return [0.0, $percentage, 'Past or completed appointments require an administrator to reschedule.'];
+            return [0.0, $percentage, 'Past or completed appointments require an administrator to reschedule.', [], $hours];
         }
 
         if ($now->gte($start->copy()->subHours($hours))) {
             $chargedServiceIds[] = $slot->service_id;
+            $nextSlot = $matchingSlots->first();
+            $slotChangesByServiceId[$slot->service_id] ??= [
+                'service_name' => $slot->service->name ?? 'Service',
+                'old_date' => Carbon::parse($slot->date)->toDateString(),
+                'old_start_time' => Carbon::parse($slot->start_time)->format('g:i A'),
+                'new_date' => $nextSlot ? Carbon::parse($nextSlot['date'])->toDateString() : null,
+                'new_start_time' => $nextSlot ? Carbon::parse($nextSlot['start_time'])->format('g:i A') : null,
+            ];
         }
     }
 
-    $subtotal = $order->services
-        ->whereIn('service_id', $chargedServiceIds)
-        ->filter(fn ($service) => $service->status !== 'cancelled' && !$service->is_completed)
-        ->sum('amount');
+    $chargedServices = $order->services
+        ->whereIn('service_id', array_unique($chargedServiceIds))
+        ->filter(fn ($service) => $service->status !== 'cancelled' && !$service->is_completed);
 
-    return [round($subtotal * $percentage / 100, 2), $percentage, null];
+    $subtotal = $chargedServices->sum('amount');
+    $rescheduledServices = $chargedServices->map(function ($service) use ($percentage, $slotChangesByServiceId) {
+        $change = $slotChangesByServiceId[$service->service_id] ?? [];
+        $amount = (float) $service->amount;
+        return [
+            'service_uuid' => $service->uuid,
+            'service_name' => $service->custom ?: ($change['service_name'] ?? 'Service'),
+            'service_amount' => round($amount, 2),
+            'fee_cents' => (int) round($amount * $percentage),
+            'old_date' => $change['old_date'] ?? null,
+            'old_start_time' => $change['old_start_time'] ?? null,
+            'new_date' => $change['new_date'] ?? null,
+            'new_start_time' => $change['new_start_time'] ?? null,
+        ];
+    })->values()->all();
+
+    return [round($subtotal * $percentage / 100, 2), $percentage, null, $rescheduledServices, $hours];
 }
 
 private function processSlots($order, array $incomingSlots): array

@@ -474,9 +474,7 @@ class OrderCancellationController extends Controller
                     }
                 }
 
-                $slot->google_event_id = null;
-                $slot->status = 'cancelled';
-                $slot->save();
+                $slot->delete();
             }
 
             if (!$vendor && !empty($orderService->vendor_id)) {
@@ -818,6 +816,70 @@ class OrderCancellationController extends Controller
     }
 
     /**
+     * Create an issued Late Reschedule Fee invoice linked to each rescheduled service.
+     */
+    public function createLateRescheduleFeeInvoice(Order $order, array $rescheduledServices, float $feePercentage): Invoice
+    {
+        $province = $order->agent->headquarter_province ?? $order->property->province ?? 'ON';
+        $taxInfo = (new InvoiceController)->getCanadaTaxRate($province);
+
+        $orderServicesByUuid = $order->services()->with('service')->get()->keyBy('uuid');
+        $items = [];
+        $subtotal = 0.0;
+        $serviceLabels = [];
+
+        foreach ($rescheduledServices as $detail) {
+            $orderService = $orderServicesByUuid->get($detail['service_uuid'] ?? null);
+            $itemAmount = round(((int) ($detail['fee_cents'] ?? 0)) / 100, 2);
+            if ($itemAmount <= 0) {
+                continue;
+            }
+            $serviceName = $detail['service_name'] ?? $orderService?->service?->name ?? 'Service';
+            $serviceIdLabel = $orderService ? "Service #{$orderService->service_id}" : $serviceName;
+            $serviceLabels[] = $serviceIdLabel;
+            $subtotal += $itemAmount;
+
+            $items[] = [
+                'order_service_id' => $orderService?->id,
+                'description' => "Late Reschedule Fee - {$serviceName} ({$feePercentage}% of service subtotal)",
+                'quantity' => 1,
+                'unit_price' => $itemAmount,
+                'amount' => $itemAmount,
+            ];
+        }
+
+        $subtotal = round($subtotal, 2);
+        $taxAmount = round($subtotal * ($taxInfo['rate'] / 100), 2);
+
+        $notes = count($serviceLabels) > 0
+            ? 'Late Reschedule Fee - ' . implode(', ', $serviceLabels) . " (Order #{$order->id})"
+            : "Late Reschedule Fee - Order #{$order->id}";
+
+        $feeInvoice = Invoice::create([
+            'organization_id' => $order->organization_id,
+            'order_id' => $order->id,
+            'agent_id' => $order->agent_id,
+            'status' => 'issued',
+            'subtotal' => $subtotal,
+            'tax_rate' => $taxInfo['rate'],
+            'tax_amount' => $taxAmount,
+            'tax_details' => [$taxInfo['name'] => ['rate' => $taxInfo['rate'], 'amount' => $taxAmount]],
+            'total' => $subtotal + $taxAmount,
+            'paid_amount' => 0.0,
+            'currency' => 'cad',
+            'issued_at' => now(),
+            'notes' => $notes,
+            'agent_type' => 'primary',
+        ]);
+
+        foreach ($items as $item) {
+            $feeInvoice->items()->create($item);
+        }
+
+        return $feeInvoice;
+    }
+
+    /**
      * Helper to locate an individual service invoice containing exactly this service.
      */
     protected function findIndividualServiceInvoice(int $orderId, int $orderServiceId): ?Invoice
@@ -1029,8 +1091,11 @@ class OrderCancellationController extends Controller
                 'role' => 'admin',
             ];
 
-            // 2. Agent
-            if ($order->agent && $order->agent->email) {
+            // 2. Agent (skip self-notification when an agent/sub-account cancels)
+            $cancelledBy = auth()->user();
+            $isAgentCancelling = $cancelledBy instanceof \App\Models\Agent
+                || $cancelledBy instanceof \App\Models\SubAccount;
+            if (!$isAgentCancelling && $order->agent && $order->agent->email) {
                 $recipients[] = [
                     'email' => $order->agent->email,
                     'name' => trim($order->agent->first_name . ' ' . $order->agent->last_name),

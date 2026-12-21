@@ -461,7 +461,7 @@ class OrderCancellationTest extends TestCase
         $response->assertStatus(200);
 
         $this->assertDatabaseHas('order_services', ['id' => $orderService->id, 'status' => 'cancelled']);
-        $this->assertDatabaseHas('order_slots', ['id' => $slot->id, 'status' => 'cancelled']);
+        $this->assertDatabaseMissing('order_slots', ['id' => $slot->id]);
 
         // Assert order amount decreased
         $this->assertEquals(300.00, (float)$this->order->fresh()->amount); // 500.00 - 200.00

@@ -67,6 +67,10 @@ class EmailDispatchService
             // Merge pre-seeded options data so overrides take precedence
             $data = array_merge($data, array_filter($preSeededData, fn($v) => !is_null($v)));
 
+            // Re-enforce role-based privacy guards AFTER merging pre-seeded data
+            // so vendors can NEVER receive pricing, payment status, or invoice fields.
+            $data = $this->applyRolePrivacyFilters($recipient['role'] ?? 'agent', $data);
+
 
             try {
                 // Resolve template: org DB override → default Blade
@@ -1060,13 +1064,7 @@ class EmailDispatchService
 
         if ($overrideHtml) {
             $placeholders = $this->buildPlaceholders($eventType, $org, $recipient, $data);
-            $parsedContent = $overrideHtml;
-            foreach ($placeholders as $k => $val) {
-                if (is_array($val) || is_object($val)) continue;
-                $valStr = (string) $val;
-                $parsedContent = preg_replace('/\{\{\s*' . preg_quote($k, '/') . '\s*\}\}/i', $valStr, $parsedContent);
-                $parsedContent = preg_replace('/\{\s*' . preg_quote($k, '/') . '\s*\}/i', $valStr, $parsedContent);
-            }
+            $parsedContent = EmailTemplate::replacePlaceholders($overrideHtml, $placeholders);
 
             $subject = null;
             if (!empty($data['subject_overrides']) && is_array($data['subject_overrides'])) {
@@ -1078,12 +1076,7 @@ class EmailDispatchService
             if (!$subject) {
                 $subject = $eventConfig['label'] ?? 'Notification';
             }
-            foreach ($placeholders as $k => $val) {
-                if (is_array($val) || is_object($val)) continue;
-                $valStr = (string) $val;
-                $subject = preg_replace('/\{\{\s*' . preg_quote($k, '/') . '\s*\}\}/i', $valStr, $subject);
-                $subject = preg_replace('/\{\s*' . preg_quote($k, '/') . '\s*\}/i', $valStr, $subject);
-            }
+            $subject = EmailTemplate::replacePlaceholders($subject, $placeholders);
 
             $dynAttachments = $this->resolveDynamicAttachments($eventType, $data);
             return new \App\Mail\DynamicMailable($parsedContent, $subject, $org, $role, $dynAttachments);
@@ -1126,11 +1119,7 @@ class EmailDispatchService
             $parsedContent = $template->parseContent($placeholders);
 
             // Also parse placeholders inside the template title (subject line)
-            $subject = $template->title;
-            foreach ($placeholders as $key => $val) {
-                if (is_array($val) || is_object($val)) continue;
-                $subject = str_replace('{{' . $key . '}}', (string) $val, $subject);
-            }
+            $subject = EmailTemplate::replacePlaceholders((string) $template->title, $placeholders);
 
             $dynAttachments = $this->resolveDynamicAttachments($eventType, $data);
 
@@ -1593,10 +1582,68 @@ class EmailDispatchService
     }
 
     /**
+     * Re-enforce role-based privacy rules so sensitive pricing/payment data
+     * never leaks to vendors (even when passed via pre-seeded dispatch options).
+     */
+    protected function applyRolePrivacyFilters(string $role, array $data): array
+    {
+        if ($role !== 'vendor') {
+            return $data;
+        }
+
+        $data['amount'] = null;
+        $data['payment_status'] = null;
+        $data['cancellation_fee'] = null;
+        $data['price_change'] = null;
+        $data['invoice_id'] = null;
+        $data['invoice_number'] = null;
+        $data['invoice_total'] = null;
+        $data['invoice_paid_amount'] = null;
+        $data['invoice_remaining_balance'] = null;
+        $data['billing_url'] = null;
+
+        if (!empty($data['changes_summary'])) {
+            if (is_array($data['changes_summary'])) {
+                $filtered = array_values(array_filter(
+                    $data['changes_summary'],
+                    fn ($item) => !$this->isPriceChangeLine((string) $item)
+                ));
+                $data['changes_summary'] = $filtered;
+            } elseif (is_string($data['changes_summary'])) {
+                $parts = array_map('trim', explode(',', $data['changes_summary']));
+                $filtered = array_values(array_filter(
+                    $parts,
+                    fn ($item) => $item !== '' && !$this->isPriceChangeLine($item)
+                ));
+                $data['changes_summary'] = implode(', ', $filtered);
+            }
+        }
+
+        return $data;
+    }
+
+    /**
+     * Detect price/payment summary lines that must not be shown to vendors.
+     */
+    protected function isPriceChangeLine(string $line): bool
+    {
+        return (bool) preg_match(
+            '/\b(price changed|order total|total changed|total \$|payment status|amount changed|refund|invoice)\b/i',
+            $line
+        );
+    }
+
+    /**
      * Build standard placeholders map for template interpolation.
      */
     public function buildPlaceholders(string $eventType, ?Organization $org, array $recipient, array $data): array
     {
+        $role = $recipient['role'] ?? 'agent';
+        $isVendor = ($role === 'vendor');
+        $order = $data['order'] ?? null;
+
+        $data = $this->applyRolePrivacyFilters($role, $data);
+
         $changesSummary = '';
         if (!empty($data['changes_summary'])) {
             if (is_array($data['changes_summary'])) {
@@ -1608,9 +1655,50 @@ class EmailDispatchService
             }
         }
 
+        // Structured order update fields (if provided)
+        $emailChanges = is_array($data['email_changes'] ?? null) ? $data['email_changes'] : [];
+        $servicesAdded = !empty($emailChanges['services_added']) ? implode(', ', (array) $emailChanges['services_added']) : ($data['services_added'] ?? '');
+        $servicesRemoved = !empty($emailChanges['services_removed']) ? implode(', ', (array) $emailChanges['services_removed']) : ($data['services_removed'] ?? '');
+        $slotsAdded = !empty($emailChanges['slots_added']) ? implode(', ', (array) $emailChanges['slots_added']) : ($data['slots_added'] ?? '');
+        $slotsModified = !empty($emailChanges['slots_modified']) ? implode(', ', (array) $emailChanges['slots_modified']) : ($data['slots_modified'] ?? '');
+        $priceChange = '';
+        if (!$isVendor) {
+            if (!empty($emailChanges['price_changed'])) {
+                $priceChange = 'Price changed from $'
+                    . number_format((float) ($emailChanges['old_amount'] ?? 0), 2)
+                    . ' to $'
+                    . number_format((float) ($emailChanges['new_amount'] ?? 0), 2);
+            } elseif (!empty($data['price_change'])) {
+                $priceChange = (string) $data['price_change'];
+            }
+        }
+
         $companyName = $org?->name ?: config('app.name', 'Tojuco Solutions');
         $companyEmail = $org?->contact_email ?: config('services.resend.from_address', 'support@tojuco.com');
         $companyPhone = $org?->contact_phone ?: '604-788-7783';
+
+        $portalBaseUrl = $this->resolvePortalBaseUrl($role, $org);
+        $actionUrl = $data['service_url']
+            ?? ($isVendor ? ($portalBaseUrl ? "{$portalBaseUrl}/dashboard/calendar" : '') : ($portalBaseUrl ? "{$portalBaseUrl}/dashboard" : ''));
+        $billingUrl = (!$isVendor && $portalBaseUrl) ? "{$portalBaseUrl}/dashboard/billing" : '';
+
+        $orderSummary = $data['order_summary'] ?? '';
+        if ($orderSummary === '' && $order) {
+            $summaryParts = [];
+            if (!empty($order->id)) {
+                $summaryParts[] = "Order #{$order->id}";
+            }
+            if (!empty($order->property_address)) {
+                $summaryParts[] = $order->property_address;
+            }
+            if (!empty($order->order_status)) {
+                $summaryParts[] = "Status: {$order->order_status}";
+            }
+            if (!$isVendor && isset($order->amount)) {
+                $summaryParts[] = 'Total: $' . number_format((float) $order->amount, 2);
+            }
+            $orderSummary = implode(' | ', $summaryParts);
+        }
 
         $paymentScope = $data['payment_scope_description'] ?? ($data['payment_for'] ?? ($data['payment_scope'] ?? 'Full Order Invoice'));
         $paymentDate = !empty($data['payment']?->paid_at) 
@@ -1620,6 +1708,9 @@ class EmailDispatchService
         return [
             // Order & Property details
             'order_id'          => $data['order_id'] ?? '',
+            'order_status'      => $data['order_status'] ?? ($order?->order_status ?? ''),
+            'payment_status'    => $isVendor ? '' : ($data['payment_status'] ?? ($order?->payment_status ?? '')),
+            'order_summary'     => $orderSummary,
             'property_address'  => $data['property_address'] ?? $data['propertyAddress'] ?? '',
             'listing_address'   => $data['property_address'] ?? $data['propertyAddress'] ?? '',
             'property_location' => $data['property_location'] ?? $data['propertyLocation'] ?? '',
@@ -1627,11 +1718,19 @@ class EmailDispatchService
             'agent_name'        => $data['agent_name'] ?? $data['agentName'] ?? '',
             'agent_email'       => $data['agent_email'] ?? '',
             'agent_phone'       => $data['agent_phone'] ?? '',
-            'amount'            => $data['amount'] ?? '',
+            'amount'            => $isVendor ? '' : ($data['amount'] ?? ''),
             'service_name'      => $data['service_name'] ?? '',
             'service_url'       => $data['service_url'] ?? '',
+            'action_url'        => $actionUrl,
+            'portal_url'        => $portalBaseUrl,
+            'billing_url'       => $billingUrl,
             'custom_message'    => $data['custom_message'] ?? '',
             'changes_summary'   => $changesSummary,
+            'services_added'    => $servicesAdded,
+            'services_removed'  => $servicesRemoved,
+            'slots_added'       => $slotsAdded,
+            'slots_modified'    => $slotsModified,
+            'price_change'      => $priceChange,
             // Password reset
             'name'              => $data['recipient_name'] ?? '',
             'reset_link'        => $data['reset_link'] ?? $data['url'] ?? '',

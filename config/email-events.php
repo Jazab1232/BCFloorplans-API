@@ -21,7 +21,7 @@ return [
             'agent' => true,
             'vendor' => true,
         ],
-        'variables' => ['order_id', 'property_address', 'changes_summary', 'company_name', 'company_email', 'company_phone'],
+        'variables' => ['order_id', 'property_address', 'order_status', 'payment_status', 'amount', 'changes_summary', 'services_added', 'services_removed', 'slots_added', 'slots_modified', 'price_change', 'billing_url', 'company_name', 'company_email', 'company_phone'],
         'mailable_class' => \App\Mail\OrderUpdated::class,
     ],
     'order_cancelled' => [
