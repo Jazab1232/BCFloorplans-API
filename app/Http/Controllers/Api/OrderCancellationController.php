@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Order;
+use App\Models\Organization;
 use App\Models\OrderSlot;
 use App\Models\OrderService;
 use App\Models\Invoice;
@@ -11,6 +12,7 @@ use App\Models\AgentPayment;
 use App\Models\Agent;
 use App\Models\Vendor;
 use App\Services\SettingsService;
+use App\Services\StripeResolverService;
 use App\Jobs\SyncOrderCalendarEvents;
 use App\Jobs\SyncVoidInvoiceToQuickBooks;
 use App\Jobs\SyncRefundToQuickBooks;
@@ -967,20 +969,31 @@ class OrderCancellationController extends Controller
         $stripeRefundId = null;
 
         if ($stripePayment) {
-            try {
-                $stripe = new StripeClient(config('services.stripe.secret'));
-                $refund = $stripe->refunds->create([
-                    'payment_intent' => $stripePayment->stripe_payment_intent_id,
-                    'amount' => intval($refundAmount * 100),
-                    'metadata' => [
-                        'invoice_uuid' => $invoice->uuid,
-                        'notes' => $notes
-                    ]
+            $organization = $invoice->organization_id
+                ? Organization::find($invoice->organization_id)
+                : ($invoice->order?->organization_id ? Organization::find($invoice->order->organization_id) : null);
+            if (!StripeResolverService::isUsingOwnStripe($organization)) {
+                Log::warning('Stripe Refund on booking cancel skipped — organization has not configured BYO Stripe, falling back to manual.', [
+                    'invoice_uuid' => $invoice->uuid,
+                    'organization_id' => $organization?->id,
                 ]);
-                $refundMethod = 'stripe';
-                $stripeRefundId = $refund->id;
-            } catch (\Exception $e) {
-                Log::error('Stripe Refund error on booking cancel: ' . $e->getMessage());
+            } else {
+                try {
+                    $stripe = StripeResolverService::clientForOrganization($organization);
+                    $refund = $stripe->refunds->create([
+                        'payment_intent' => $stripePayment->stripe_payment_intent_id,
+                        'amount' => intval(round((float) $refundAmount * 100)),
+                        'metadata' => [
+                            'invoice_uuid' => $invoice->uuid,
+                            'organization_id' => $organization ? (string) $organization->id : '',
+                            'notes' => $notes,
+                        ]
+                    ]);
+                    $refundMethod = 'stripe';
+                    $stripeRefundId = $refund->id;
+                } catch (\Exception $e) {
+                    Log::error('Stripe Refund error on booking cancel: ' . $e->getMessage());
+                }
             }
         }
 

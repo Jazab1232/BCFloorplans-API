@@ -5,7 +5,9 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Stripe\StripeClient;
+use App\Models\Organization;
 use App\Models\Vendor;
+use App\Services\StripeResolverService;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 
@@ -70,19 +72,41 @@ class VendorStripeConnectController extends Controller
             ], 401);
         }
 
-        $stripeKey = config('services.stripe.secret');
-        if (empty($stripeKey)) {
-            Log::error('Stripe secret key is not configured in services.stripe.secret.');
-            return response()->json([
-                'success' => false,
-                'error' => 'Stripe secret key is not configured.',
-                'message' => 'Stripe secret key is not configured.',
-            ], 500);
+        $organization = $vendor->organization_id
+            ? Organization::find($vendor->organization_id)
+            : null;
+        if (!$organization && app()->bound('current_organization_id') && app('current_organization_id')) {
+            $organization = Organization::find(app('current_organization_id'));
         }
 
-        $stripe = new StripeClient($stripeKey);
+        $stripeKey = StripeResolverService::secretKeyForOrganization($organization);
+        if (empty($stripeKey)) {
+            Log::warning('BYO Stripe not configured for vendor Connect onboarding.', [
+                'organization_id' => $organization?->id,
+                'vendor_uuid' => $vendor->uuid,
+            ]);
+            return (new \App\Exceptions\OrganizationStripeNotConfiguredException())->render($request);
+        }
+
+        $stripe = StripeResolverService::clientForOrganization($organization);
 
         try {
+            // Auto-recover if vendor's stored stripe_account_id belongs to a different
+            // Stripe account (e.g. org switched to BYO after vendor onboarded on platform).
+            if (!empty($vendor->stripe_account_id)) {
+                try {
+                    $stripe->accounts->retrieve($vendor->stripe_account_id);
+                } catch (\Stripe\Exception\InvalidRequestException | \Stripe\Exception\PermissionException $mismatch) {
+                    Log::warning('Vendor Stripe Connect account not accessible on org Stripe account; resetting to re-onboard.', [
+                        'vendor_uuid' => $vendor->uuid,
+                        'old_stripe_account_id' => $vendor->stripe_account_id,
+                        'organization_id' => $organization?->id,
+                        'error' => $mismatch->getMessage(),
+                    ]);
+                    $vendor->stripe_account_id = null;
+                }
+            }
+
             // Create a new Stripe Express account if not exists
             if (empty($vendor->stripe_account_id)) {
                 $accountParams = [
@@ -90,6 +114,10 @@ class VendorStripeConnectController extends Controller
                     'business_type' => 'individual', // or company
                     'capabilities' => [
                         'transfers' => ['requested' => true],
+                    ],
+                    'metadata' => [
+                        'vendor_uuid' => $vendor->uuid,
+                        'organization_id' => $organization ? (string) $organization->id : '',
                     ],
                 ];
 
@@ -122,6 +150,15 @@ class VendorStripeConnectController extends Controller
 
         } catch (\Exception $e) {
             Log::error('Stripe onboarding error for vendor ' . $vendor->uuid . ': ' . $e->getMessage());
+
+            if (str_contains(strtolower($e->getMessage()), 'signed up for connect')) {
+                $connectMessage = "Stripe Connect is not enabled on this organization's Stripe account. Please enable Connect in your Stripe Dashboard first.";
+                return response()->json([
+                    'success' => false,
+                    'error' => $connectMessage,
+                    'message' => $connectMessage,
+                ], 422);
+            }
 
             return response()->json([
                 'success' => false,

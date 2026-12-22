@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Invoice;
 use App\Models\InvoiceItem;
 use App\Models\Order;
+use App\Models\Organization;
 use App\Models\Agent;
 use App\Models\OrderService;
 use App\Models\AgentPayment;
@@ -21,6 +22,7 @@ use App\Models\Notification;
 use App\Models\Vendor;
 use Carbon\Carbon;
 use App\Services\InvoicePdfService;
+use App\Services\StripeResolverService;
 
 class InvoiceController extends Controller
 {
@@ -1334,28 +1336,42 @@ class InvoiceController extends Controller
             $stripeRefundId = null;
 
             if ($stripePayment) {
-                try {
-                    $stripe = new StripeClient(config('services.stripe.secret'));
-                    $refund = $stripe->refunds->create([
-                        'payment_intent' => $stripePayment->stripe_payment_intent_id,
-                        'amount' => intval($refundAmount * 100),
-                        'metadata' => ['invoice_uuid' => $invoice->uuid, 'notes' => $request->notes]
-                    ]);
-                    $refundMethod = 'stripe';
-                    $stripeRefundId = $refund->id;
-                } catch (\Stripe\Exception\InvalidRequestException $e) {
-                    // PI not found on this Stripe account (e.g. env mismatch, test vs live).
-                    // Fall back to a manual refund so the accounting record is still created.
-                    Log::warning('Stripe Refund skipped — PI not found on this account, falling back to manual: ' . $e->getMessage(), [
+                $organization = $invoice->organization_id
+                    ? Organization::find($invoice->organization_id)
+                    : ($invoice->order?->organization_id ? Organization::find($invoice->order->organization_id) : null);
+                if (!StripeResolverService::isUsingOwnStripe($organization)) {
+                    Log::warning('Stripe Refund skipped — organization has not configured BYO Stripe, falling back to manual.', [
                         'invoice_uuid' => $invoice->uuid,
-                        'stripe_pi'    => $stripePayment->stripe_payment_intent_id,
+                        'organization_id' => $organization?->id,
                     ]);
-                    $refundMethod = 'manual';
-                    $stripeRefundId = null;
-                } catch (\Exception $e) {
-                    DB::rollBack();
-                    Log::error('Stripe Refund error: ' . $e->getMessage());
-                    return response()->json(['success' => false, 'message' => 'Stripe error: ' . $e->getMessage()], 500);
+                } else {
+                    try {
+                        $stripe = StripeResolverService::clientForOrganization($organization);
+                        $refund = $stripe->refunds->create([
+                            'payment_intent' => $stripePayment->stripe_payment_intent_id,
+                            'amount' => intval(round((float) $refundAmount * 100)),
+                            'metadata' => [
+                                'invoice_uuid' => $invoice->uuid,
+                                'organization_id' => $organization ? (string) $organization->id : '',
+                                'notes' => $request->notes,
+                            ]
+                        ]);
+                        $refundMethod = 'stripe';
+                        $stripeRefundId = $refund->id;
+                    } catch (\Stripe\Exception\InvalidRequestException $e) {
+                        // PI not found on this Stripe account (e.g. env mismatch, test vs live).
+                        // Fall back to a manual refund so the accounting record is still created.
+                        Log::warning('Stripe Refund skipped — PI not found on this account, falling back to manual: ' . $e->getMessage(), [
+                            'invoice_uuid' => $invoice->uuid,
+                            'stripe_pi'    => $stripePayment->stripe_payment_intent_id,
+                        ]);
+                        $refundMethod = 'manual';
+                        $stripeRefundId = null;
+                    } catch (\Exception $e) {
+                        DB::rollBack();
+                        Log::error('Stripe Refund error: ' . $e->getMessage());
+                        return response()->json(['success' => false, 'message' => 'Stripe error: ' . $e->getMessage()], 500);
+                    }
                 }
             }
 

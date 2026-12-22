@@ -17,6 +17,7 @@ use App\Models\Organization;
 use App\Models\Service;
 use Illuminate\Support\Facades\DB;
 use App\Http\Controllers\Api\StripeAgentWebhookController;
+use App\Exceptions\OrganizationStripeNotConfiguredException;
 use App\Services\StripeResolverService;
 class AgentPaymentController extends Controller
 {
@@ -181,6 +182,9 @@ class AgentPaymentController extends Controller
         }
 
         $organization = $order ? Organization::find($order->organization_id) : null;
+        if (!StripeResolverService::isUsingOwnStripe($organization)) {
+            return (new OrganizationStripeNotConfiguredException())->render($request);
+        }
         $stripe = StripeResolverService::clientForOrganization($organization);
         
         try {
@@ -192,6 +196,7 @@ class AgentPaymentController extends Controller
 
             $metadata = [
                 'agent_uuid' => $request->agent_uuid,
+                'organization_id' => $organization ? (string) $organization->id : '',
                 'order_id' => $request->order_id ?? '',
                 'invoice_uuid' => $invoiceUuid,
                 'amount' => $amount,
@@ -203,6 +208,12 @@ class AgentPaymentController extends Controller
                 'creator_name' => $creatorName,
                 'creator_email' => $creatorEmail,
             ];
+
+            if (isset($invoiceRecord) && $invoiceRecord) {
+                $metadata['invoice_number'] = (string) ($invoiceRecord->invoice_number ?? '');
+                $metadata['subtotal'] = (string) ($invoiceRecord->subtotal ?? '');
+                $metadata['tax_amount'] = (string) ($invoiceRecord->tax_amount ?? '');
+            }
 
             if ($paymentType === 'service' && $serviceId) {
                 $metadata['service_id'] = $serviceId;
@@ -411,13 +422,18 @@ class AgentPaymentController extends Controller
     try {
         Log::info("Processing Stripe Session ID: " . $id);
 
-        // BYO Stripe: resolve organization from the authenticated user's context.
-        // The session was originally created with this org's Stripe key, so we must
-        // use the same key to retrieve it. We re-verify against the order below.
+        // BYO Stripe: resolve organization from current tenant context, authenticated user,
+        // or explicit organization_uuid query param so we retrieve the session from the
+        // same Stripe account that created it.
         $authenticatedUser = auth()->user();
-        $organization = null;
-        if ($authenticatedUser && $authenticatedUser->organization_id) {
+        $organization = (app()->bound('current_organization_id') && app('current_organization_id'))
+            ? Organization::find(app('current_organization_id'))
+            : null;
+        if (!$organization && $authenticatedUser && $authenticatedUser->organization_id) {
             $organization = Organization::find($authenticatedUser->organization_id);
+        }
+        if (!$organization && $request->query('organization_uuid')) {
+            $organization = Organization::where('uuid', $request->query('organization_uuid'))->first();
         }
 
         $stripe = StripeResolverService::clientForOrganization($organization);
@@ -676,6 +692,8 @@ class AgentPaymentController extends Controller
             ],
         ]);
         
+    } catch (OrganizationStripeNotConfiguredException $e) {
+        return $e->render($request);
     } catch (\Exception $e) {
         Log::error('Stripe session processing error: ' . $e->getMessage());
         return response()->json([

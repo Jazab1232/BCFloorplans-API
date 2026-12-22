@@ -12,7 +12,7 @@ class StripeCheckoutCancellationService
     public function expireOpenSessions(Order $order, ?OrderService $service = null): void
     {
         $organization = $order->organization;
-        if (!$organization?->stripe_secret_key && !config('services.stripe.secret')) {
+        if (!StripeResolverService::isUsingOwnStripe($organization)) {
             return;
         }
 

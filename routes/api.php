@@ -79,6 +79,7 @@ Route::group(["middleware" => ["auth.any:api,agent-api,subaccount-api,vendor-api
     Route::get('/organizations/{uuid}/branding', [BrandingController::class, 'show']);
     // BYO Stripe — update per-org Stripe credentials (super admin only in practice)
     Route::patch('/organizations/{uuid}/stripe-keys', [OrganizationController::class, 'updateStripeKeys']);
+    Route::get('/stripe/mode', [OrganizationController::class, 'stripeMode']);
 
     Route::get('/settings', [SettingsController::class, 'index']);
     Route::get('/tax-settings', [TaxSettingsController::class, 'show']);
@@ -599,7 +600,7 @@ Route::get('/stripe/onboard/success', [VendorStripeConnectController::class, 'on
 Route::get('/stripe/onboard/refresh', [VendorStripeConnectController::class, 'onboardingRefresh']);
 // Route::post('/stripe/webhook', [StripeWebhookController::class, 'handleWebhook']);
 
-Route::post('/webhook/stripe/agentpayment', [StripeAgentWebhookController::class, 'handleWebhook']);
+Route::post('/webhook/stripe/agentpayment/{organizationUuid?}', [StripeAgentWebhookController::class, 'handleWebhook']);
 
     Route::get('/quickbooks/callback', [QuickBooksController::class, 'callback']);
 

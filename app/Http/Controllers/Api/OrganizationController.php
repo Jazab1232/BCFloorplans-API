@@ -81,10 +81,25 @@ class OrganizationController extends Controller
                 'domains.*.domain' => 'required|string|max:255',
                 'domains.*.portal_type' => 'required|string|in:admin,agent,vendor,tours',
                 // BYO Stripe — optional at creation time
+                'byo_stripe_enabled' => 'nullable|boolean',
                 'stripe_publishable_key' => 'nullable|string|max:255',
                 'stripe_secret_key' => 'nullable|string|max:500',
                 'stripe_webhook_secret' => 'nullable|string|max:500',
             ]);
+
+            if (array_key_exists('byo_stripe_enabled', $data)) {
+                if ($data['byo_stripe_enabled'] === false) {
+                    $data['stripe_publishable_key'] = null;
+                    $data['stripe_secret_key'] = null;
+                    $data['stripe_webhook_secret'] = null;
+                }
+                unset($data['byo_stripe_enabled']);
+            }
+
+            $this->validateStripeKeyModePair(
+                $data['stripe_publishable_key'] ?? null,
+                $data['stripe_secret_key'] ?? null
+            );
 
             if (empty($data['slug'])) {
                 $data['slug'] = Str::slug($data['name']) . '-' . Str::random(4);
@@ -236,10 +251,28 @@ class OrganizationController extends Controller
                 'domains.*.domain' => 'required|string|max:255',
                 'domains.*.portal_type' => 'required|string|in:admin,agent,vendor,tours',
                 // BYO Stripe — allow updating keys here too
+                'byo_stripe_enabled' => 'nullable|boolean',
                 'stripe_publishable_key' => 'nullable|string|max:255',
                 'stripe_secret_key' => 'nullable|string|max:500',
                 'stripe_webhook_secret' => 'nullable|string|max:500',
             ]);
+
+            if (array_key_exists('byo_stripe_enabled', $data)) {
+                if ($data['byo_stripe_enabled'] === false) {
+                    $data['stripe_publishable_key'] = null;
+                    $data['stripe_secret_key'] = null;
+                    $data['stripe_webhook_secret'] = null;
+                }
+                unset($data['byo_stripe_enabled']);
+            }
+
+            $effectivePk = array_key_exists('stripe_publishable_key', $data)
+                ? ($data['stripe_publishable_key'] === '' ? null : $data['stripe_publishable_key'])
+                : $organization->stripe_publishable_key;
+            $effectiveSk = (array_key_exists('stripe_secret_key', $data) && $data['stripe_secret_key'] !== null)
+                ? ($data['stripe_secret_key'] === '' ? null : $data['stripe_secret_key'])
+                : $organization->stripe_secret_key;
+            $this->validateStripeKeyModePair($effectivePk, $effectiveSk);
 
             if (empty($data['slug']) && isset($data['name'])) {
                 $data['slug'] = Str::slug($data['name']) . '-' . Str::random(4);
@@ -479,6 +512,7 @@ class OrganizationController extends Controller
             $organization = $query->firstOrFail();
 
             $data = $request->validate([
+                'byo_stripe_enabled'     => 'nullable|boolean',
                 'stripe_publishable_key' => 'nullable|string|max:255',
                 'stripe_secret_key'      => 'nullable|string|max:500',
                 'stripe_webhook_secret'  => 'nullable|string|max:500',
@@ -494,13 +528,33 @@ class OrganizationController extends Controller
                 }
             }
 
+            if (array_key_exists('byo_stripe_enabled', $updatePayload)) {
+                if ($updatePayload['byo_stripe_enabled'] === false) {
+                    $updatePayload['stripe_publishable_key'] = null;
+                    $updatePayload['stripe_secret_key'] = null;
+                    $updatePayload['stripe_webhook_secret'] = null;
+                }
+                unset($updatePayload['byo_stripe_enabled']);
+            }
+
+            $effectivePk = array_key_exists('stripe_publishable_key', $updatePayload)
+                ? $updatePayload['stripe_publishable_key']
+                : $organization->stripe_publishable_key;
+            $effectiveSk = array_key_exists('stripe_secret_key', $updatePayload)
+                ? $updatePayload['stripe_secret_key']
+                : $organization->stripe_secret_key;
+            $this->validateStripeKeyModePair($effectivePk, $effectiveSk);
+
             $organization->update($updatePayload);
+
+            $freshOrg = $organization->fresh();
 
             Log::info('BYO Stripe keys updated for organization', [
                 'organization_id' => $organization->id,
                 'organization_slug' => $organization->slug,
                 'fields_updated' => array_keys($updatePayload),
-                'byo_mode' => $organization->fresh()->isUsingOwnStripe(),
+                'byo_mode' => $freshOrg->isUsingOwnStripe(),
+                'stripe_mode' => $freshOrg->stripe_mode,
             ]);
 
             return response()->json([
@@ -508,10 +562,13 @@ class OrganizationController extends Controller
                 'message' => 'Stripe keys updated successfully.',
                 'data'    => [
                     'uuid'                       => $organization->uuid,
-                    'has_stripe_publishable_key' => !empty($organization->fresh()->stripe_publishable_key),
-                    'has_stripe_secret_key'      => !empty($organization->fresh()->stripe_secret_key),
-                    'has_stripe_webhook_secret'  => !empty($organization->fresh()->stripe_webhook_secret),
-                    'byo_stripe_enabled'         => $organization->fresh()->isUsingOwnStripe(),
+                    'has_stripe_publishable_key' => !empty($freshOrg->stripe_publishable_key),
+                    'has_stripe_secret_key'      => !empty($freshOrg->stripe_secret_key),
+                    'has_stripe_webhook_secret'  => !empty($freshOrg->stripe_webhook_secret),
+                    'byo_stripe_enabled'         => $freshOrg->isUsingOwnStripe(),
+                    'stripe_mode'                => $freshOrg->stripe_mode,
+                    'stripe_setup_complete'      => $freshOrg->stripe_setup_complete,
+                    'missing_stripe_fields'      => StripeResolverService::missingSetupFields($freshOrg),
                 ],
             ]);
 
@@ -527,6 +584,56 @@ class OrganizationController extends Controller
                 'message' => 'Failed to update Stripe keys',
                 'error'   => config('app.env') === 'production' ? null : $e->getMessage(),
             ], 500);
+        }
+    }
+
+    /**
+     * Return the active Stripe mode (sandbox/live/unconfigured) for the current
+     * or requested organization so the UI can warn staff before transactions.
+     */
+    public function stripeMode(Request $request)
+    {
+        $organization = null;
+
+        if ($request->filled('organization_uuid')) {
+            $organization = Organization::where('uuid', $request->query('organization_uuid'))->first();
+        } elseif (app()->bound('current_organization_id') && app('current_organization_id')) {
+            $organization = Organization::find(app('current_organization_id'));
+        } elseif (auth()->user() && !empty(auth()->user()->organization_id)) {
+            $organization = Organization::find(auth()->user()->organization_id);
+        }
+
+        $user = auth()->user();
+        $isGlobalSuperAdmin = $organization === null && ($user instanceof User) && $user->organization_id === null;
+
+        return response()->json([
+            'status' => true,
+            'data' => [
+                'stripe_mode' => StripeResolverService::modeForOrganization($organization),
+                'byo_stripe_enabled' => StripeResolverService::isUsingOwnStripe($organization),
+                'stripe_setup_complete' => StripeResolverService::isSetupComplete($organization),
+                'missing_stripe_fields' => StripeResolverService::missingSetupFields($organization),
+                'has_stripe_publishable_key' => !empty($organization?->stripe_publishable_key),
+                'has_stripe_secret_key' => !empty($organization?->stripe_secret_key),
+                'has_stripe_webhook_secret' => !empty($organization?->stripe_webhook_secret),
+                'is_global_super_admin' => $isGlobalSuperAdmin,
+                'organization_uuid' => $organization?->uuid,
+                'organization_name' => $organization?->name,
+            ],
+        ]);
+    }
+
+    /**
+     * Prevent mixing Test (sandbox) and Live Stripe keys on the same organization.
+     */
+    private function validateStripeKeyModePair(?string $publishableKey, ?string $secretKey): void
+    {
+        if (StripeResolverService::hasKeyModeMismatch($publishableKey, $secretKey)) {
+            throw ValidationException::withMessages([
+                'stripe_secret_key' => [
+                    'Stripe key mode mismatch: Publishable Key and Secret Key must both be Test (sandbox) keys or both be Live keys.',
+                ],
+            ]);
         }
     }
 }

@@ -20,36 +20,72 @@ use Stripe\Webhook;
 use App\Services\StripeResolverService;
 class StripeAgentWebhookController extends Controller
 {
-     public function handleWebhook(Request $request)
+     public function handleWebhook(Request $request, ?string $organizationUuid = null)
     {
         $payload = $request->getContent();
         $sigHeader = $request->header('Stripe-Signature');
 
-        // BYO Stripe: peek into the payload to identify the agent, then resolve
-        // their organization so we use the correct webhook signing secret.
+        // BYO Stripe: resolve organization from route param first (dedicated per-org
+        // webhook endpoint), then fall back to metadata in the event payload.
         $organization = null;
-        try {
-            $rawData = json_decode($payload, true);
-            $agentUuid = $rawData['data']['object']['metadata']['agent_uuid'] ?? null;
-            if ($agentUuid) {
-                $agent = Agent::where('uuid', $agentUuid)->first();
-                if ($agent && $agent->organization_id) {
-                    $organization = Organization::find($agent->organization_id);
-                }
+        if ($organizationUuid) {
+            $organization = Organization::where('uuid', $organizationUuid)->first();
+            if (!$organization) {
+                Log::warning('BYO Stripe: webhook received for unknown organization UUID', [
+                    'organization_uuid' => $organizationUuid,
+                ]);
+                return response('Organization not found', 404);
             }
-        } catch (\Throwable $peekError) {
-            // Non-fatal — fall back to platform key
-            Log::warning('BYO Stripe: could not resolve org from webhook payload, using platform key', [
-                'error' => $peekError->getMessage(),
-            ]);
+        } else {
+            try {
+                $rawData = json_decode($payload, true);
+                $meta = $rawData['data']['object']['metadata'] ?? [];
+
+                if (!empty($meta['organization_id'])) {
+                    $organization = Organization::find($meta['organization_id']);
+                }
+
+                if (!$organization && !empty($meta['order_id'])) {
+                    $order = Order::withoutGlobalScopes()->find($meta['order_id']);
+                    if ($order && $order->organization_id) {
+                        $organization = Organization::find($order->organization_id);
+                    }
+                }
+
+                if (!$organization && !empty($meta['agent_uuid'])) {
+                    $agent = Agent::withoutGlobalScopes()->where('uuid', $meta['agent_uuid'])->first();
+                    if ($agent && $agent->organization_id) {
+                        $organization = Organization::find($agent->organization_id);
+                    }
+                }
+            } catch (\Throwable $peekError) {
+                // Non-fatal — fall back to platform key only when not a BYO org
+                Log::warning('BYO Stripe: could not resolve org from webhook payload', [
+                    'error' => $peekError->getMessage(),
+                ]);
+            }
         }
 
-        $secret = StripeResolverService::webhookSecretForOrganization($organization)
-            ?? 'whsec_9okG7sf9uApkaQ3AI6aJDqTCVIcDQfPj';
+        if (!$organization || !StripeResolverService::isUsingOwnStripe($organization)) {
+            Log::warning('BYO Stripe webhook rejected: organization Stripe integration is not configured', [
+                'organization_uuid' => $organizationUuid,
+                'organization_id' => $organization?->id,
+            ]);
+            return response('Organization Stripe integration is not configured', 400);
+        }
+
+        $secret = StripeResolverService::webhookSecretForOrganization($organization);
+
+        if (empty($secret)) {
+            Log::error('BYO Stripe: webhook secret not configured for organization', [
+                'organization_id' => $organization->id,
+                'organization_slug' => $organization->slug,
+            ]);
+            return response('Webhook secret not configured for organization', 400);
+        }
 
         try {
-            // Set the API key for static Stripe calls (e.g., Invoice::retrieve)
-            Stripe::setApiKey(StripeResolverService::secretKeyForOrganization($organization));
+            $stripe = StripeResolverService::clientForOrganization($organization);
 
             $event = Webhook::constructEvent(
                 $payload,
@@ -59,6 +95,7 @@ class StripeAgentWebhookController extends Controller
 
             Log::info(' Stripe event received', [
                 'type' => $event->type,
+                'organization_id' => $organization?->id,
                 'created_at' => now(),
                 'object_id' => $event->data->object->id ?? null,
             ]);
@@ -70,7 +107,7 @@ class StripeAgentWebhookController extends Controller
 
         //  We only handle checkout.session.completed
         if ($event->type === 'checkout.session.completed') {
-            $payment_done = $this->handleCheckoutSessionCompleted($event->data->object);
+            $payment_done = $this->handleCheckoutSessionCompleted($event->data->object, $stripe);
             if ($payment_done === false) {
                 return response('Failed to process payment', 500);
             }
@@ -84,7 +121,7 @@ class StripeAgentWebhookController extends Controller
         return response('Webhook handled', 200);
     }
 
-    protected function handleCheckoutSessionCompleted($session)
+    protected function handleCheckoutSessionCompleted($session, ?StripeClient $stripe = null)
     {
         try {
             $metadata = (object) ($session->metadata ?? []);
@@ -93,7 +130,7 @@ class StripeAgentWebhookController extends Controller
 
             //  Resolve agent
             $agent = isset($metadata->agent_uuid)
-                ? Agent::where('uuid', $metadata->agent_uuid)->first()
+                ? Agent::withoutGlobalScopes()->where('uuid', $metadata->agent_uuid)->first()
                 : null;
 
             if (!$agent) {
@@ -105,11 +142,11 @@ class StripeAgentWebhookController extends Controller
             $serviceId = null;
 
             $service = isset($metadata->service_id)
-                ? OrderService::where('uuid', $metadata->service_id)->first()
+                ? OrderService::withoutGlobalScopes()->where('uuid', $metadata->service_id)->first()
                 : null;
            
             $invoiceRecord = isset($metadata->invoice_uuid)
-                ? \App\Models\Invoice::where('uuid', $metadata->invoice_uuid)->first()
+                ? \App\Models\Invoice::withoutGlobalScopes()->where('uuid', $metadata->invoice_uuid)->first()
                 : null;
            
             //  Check if already exists (idempotent)
@@ -151,7 +188,12 @@ class StripeAgentWebhookController extends Controller
 
             if (!empty($session->invoice)) {
                 try {
-                    $invoice = Invoice::retrieve($session->invoice);
+                    if (!$stripe) {
+                        $orgId = $metadata->organization_id ?? $agent->organization_id ?? null;
+                        $org = $orgId ? Organization::find($orgId) : null;
+                        $stripe = StripeResolverService::clientForOrganization($org);
+                    }
+                    $invoice = $stripe->invoices->retrieve($session->invoice);
                     $invoiceUrl = $invoice->hosted_invoice_url ?? null;
                     $invoicePdf = $invoice->invoice_pdf ?? null;
                 } catch (\Exception $e) {

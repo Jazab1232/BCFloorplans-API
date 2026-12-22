@@ -7,8 +7,10 @@ use Illuminate\Http\Request;
 use App\Models\Vendor;
 use App\Models\VendorInvoice;
 use App\Models\VendorInvoiceLine;
+use App\Models\Organization;
 use App\Models\OrderService;
 use App\Models\OrderSlot;
+use App\Services\StripeResolverService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -866,18 +868,27 @@ class VendorBillingController extends Controller
             return response()->json(['success' => false, 'message' => 'Vendor has no connected Stripe account.'], 400);
         }
 
-        Stripe::setApiKey(config('services.stripe.secret'));
+        $organization = $invoice->organization_id
+            ? Organization::find($invoice->organization_id)
+            : ($vendor->organization_id ? Organization::find($vendor->organization_id) : null);
+
+        if (!StripeResolverService::isUsingOwnStripe($organization)) {
+            return (new \App\Exceptions\OrganizationStripeNotConfiguredException())->render($request);
+        }
+
+        $stripe = StripeResolverService::clientForOrganization($organization);
 
         try {
             DB::beginTransaction();
 
-            $transfer = Transfer::create([
-                'amount' => intval($invoice->total_amount * 100),
-                'currency' => $invoice->currency,
+            $transfer = $stripe->transfers->create([
+                'amount' => intval(round((float) $invoice->total_amount * 100)),
+                'currency' => strtolower($invoice->currency ?? 'cad'),
                 'destination' => $vendor->stripe_account_id,
                 'metadata' => [
                     'vendor_invoice_uuid' => $invoice->uuid,
                     'invoice_number' => $invoice->invoice_number,
+                    'organization_id' => $organization ? (string) $organization->id : '',
                     'type' => 'vendor_payout',
                 ],
             ]);
@@ -908,6 +919,21 @@ class VendorBillingController extends Controller
                 'message' => 'Payment successful.'
             ]);
 
+        } catch (\Stripe\Exception\InvalidRequestException | \Stripe\Exception\PermissionException $e) {
+            DB::rollBack();
+            Log::error("Stripe Transfer account/request error for invoice {$invoice->uuid}: " . $e->getMessage(), [
+                'organization_id' => $organization?->id,
+                'vendor_uuid' => $vendor->uuid,
+                'stripe_account_id' => $vendor->stripe_account_id,
+            ]);
+            $lower = strtolower($e->getMessage());
+            if (str_contains($lower, 'destination') || str_contains($lower, 'no such account') || str_contains($lower, 'access')) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "The vendor's connected Stripe account does not belong to this organization's Stripe account. Please ask the vendor to reconnect their Stripe account under this organization.",
+                ], 422);
+            }
+            return response()->json(['success' => false, 'message' => 'Payment failed: ' . $e->getMessage()], 500);
         } catch (Exception $e) {
             DB::rollBack();
             Log::error("Stripe Transfer failed for invoice {$invoice->uuid}: " . $e->getMessage());
