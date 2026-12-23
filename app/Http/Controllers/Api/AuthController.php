@@ -105,25 +105,52 @@ class AuthController extends Controller
 
                 // 1. Check Primary Agent
                 $agent = Agent::whereRaw('LOWER(email) = ?', [$email])->first();
-                if ($agent && Hash::check($credentials['password'], $agent->password)) {
-                    if (!$this->validateOrganizationAccess($agent, $request)) {
+                if ($agent) {
+                    if ($agent->requires_password_setup) {
                         return response()->json([
                             'status' => false,
-                            'message' => 'Unauthorized: You do not have access to this portal.'
+                            'code' => 'LEGACY_PASSWORD_SETUP_REQUIRED',
+                            'email' => $agent->email,
+                            'role' => 'agent',
+                            'message' => 'Welcome to the upgraded portal! Click below to receive a 1-click link to set your password and sign right in.',
+                        ], 403);
+                    }
+                    if (Hash::check($credentials['password'], $agent->password)) {
+                        if (!$this->validateOrganizationAccess($agent, $request)) {
+                            return response()->json([
+                                'status' => false,
+                                'message' => 'Unauthorized: You do not have access to this portal.'
+                            ], 401);
+                        }
+
+                        if ($agent->is_legacy_migrated && $agent->first_login_at === null) {
+                            \Illuminate\Support\Facades\DB::table('agents')
+                                ->where('id', $agent->id)
+                                ->update(['first_login_at' => now()]);
+                            $agent->first_login_at = now();
+                        }
+
+                        $token = $agent->createToken('agent_auth_token')->accessToken;
+
+                        return response()->json([
+                            'status' => true,
+                            'message' => 'Agent login successful',
+                            'data' => [
+                                'token' => $token,
+                                'user' => $agent->load('organization'),
+                                'type' => 'agent'
+                            ]
+                        ]);
+                    }
+                    if ($agent->is_legacy_migrated && $agent->first_login_at === null) {
+                        return response()->json([
+                            'status' => false,
+                            'code' => 'LEGACY_FIRST_LOGIN_FAILED',
+                            'email' => $agent->email,
+                            'role' => 'agent',
+                            'message' => 'Invalid credentials. If you forgot your previous portal password, request a 1-click setup link below.',
                         ], 401);
                     }
-
-                    $token = $agent->createToken('agent_auth_token')->accessToken;
-
-                    return response()->json([
-                        'status' => true,
-                        'message' => 'Agent login successful',
-                        'data' => [
-                            'token' => $token,
-                            'user' => $agent->load('organization'),
-                            'type' => 'agent'
-                        ]
-                    ]);
                 }
 
                 // 2. Check SubAccount (co_agent, assistant, agent_admin)
@@ -166,25 +193,52 @@ class AuthController extends Controller
             if ($credentials['role'] === 'vendor' || !isset($credentials['role'])) {
                 $email = strtolower(trim($credentials['email']));
                 $vendor = Vendor::whereRaw('LOWER(email) = ?', [$email])->first();
-                if ($vendor && Hash::check($credentials['password'], $vendor->password)) {
-                    if (!$this->validateOrganizationAccess($vendor, $request)) {
+                if ($vendor) {
+                    if ($vendor->requires_password_setup) {
                         return response()->json([
                             'status' => false,
-                            'message' => 'Unauthorized: You do not have access to this portal.'
+                            'code' => 'LEGACY_PASSWORD_SETUP_REQUIRED',
+                            'email' => $vendor->email,
+                            'role' => 'vendor',
+                            'message' => 'Welcome to the upgraded portal! Click below to receive a 1-click link to set your password and sign right in.',
+                        ], 403);
+                    }
+                    if (Hash::check($credentials['password'], $vendor->password)) {
+                        if (!$this->validateOrganizationAccess($vendor, $request)) {
+                            return response()->json([
+                                'status' => false,
+                                'message' => 'Unauthorized: You do not have access to this portal.'
+                            ], 401);
+                        }
+
+                        if ($vendor->is_legacy_migrated && $vendor->first_login_at === null) {
+                            \Illuminate\Support\Facades\DB::table('vendors')
+                                ->where('id', $vendor->id)
+                                ->update(['first_login_at' => now()]);
+                            $vendor->first_login_at = now();
+                        }
+
+                        $token = $vendor->createToken('vendor_auth_token')->accessToken;
+
+                        return response()->json([
+                            'status' => true,
+                            'message' => 'Vendor login successful',
+                            'data' => [
+                                'token' => $token,
+                                'user' => $vendor->load('organization'),
+                                'type' => 'vendor'
+                            ]
+                        ]);
+                    }
+                    if ($vendor->is_legacy_migrated && $vendor->first_login_at === null) {
+                        return response()->json([
+                            'status' => false,
+                            'code' => 'LEGACY_FIRST_LOGIN_FAILED',
+                            'email' => $vendor->email,
+                            'role' => 'vendor',
+                            'message' => 'Invalid credentials. If you forgot your previous portal password, request a 1-click setup link below.',
                         ], 401);
                     }
-
-                    $token = $vendor->createToken('vendor_auth_token')->accessToken;
-
-                    return response()->json([
-                        'status' => true,
-                        'message' => 'Vendor login successful',
-                        'data' => [
-                            'token' => $token,
-                            'user' => $vendor->load('organization'),
-                            'type' => 'vendor'
-                        ]
-                    ]);
                 }
             }
             // If no match
@@ -434,6 +488,12 @@ class AuthController extends Controller
 
             // Update password
             $user->password = bcrypt($password);
+            if ($user instanceof Agent || $user instanceof Vendor) {
+                $user->requires_password_setup = false;
+                if ($user->first_login_at === null) {
+                    $user->first_login_at = now();
+                }
+            }
             $user->save();
 
             // Delete the token

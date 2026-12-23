@@ -52,6 +52,11 @@ class SyncVendorPayoutToQuickBooks implements ShouldQueue
             return;
         }
 
+        if ($vInvoice->quickbooks_sync_skipped_at !== null) {
+            Log::info("QuickBooks Vendor Payout Job: Skipping excluded vendor invoice {$vInvoice->id}");
+            return;
+        }
+
         if ($vInvoice->status !== 'paid') {
             Log::info("QuickBooks Vendor Payout Job: Invoice {$vInvoice->id} is not in paid status ({$vInvoice->status}). Skipping.");
             return;

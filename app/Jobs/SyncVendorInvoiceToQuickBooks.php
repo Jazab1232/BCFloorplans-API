@@ -37,6 +37,11 @@ class SyncVendorInvoiceToQuickBooks implements ShouldQueue
             return;
         }
 
+        if ($vInvoice->quickbooks_sync_skipped_at !== null) {
+            Log::info("QuickBooks Vendor Sync Job: Skipping excluded vendor invoice {$vInvoice->id}");
+            return;
+        }
+
         Log::info("QuickBooks Vendor Sync Job: Syncing vendor invoice {$vInvoice->id} to QB");
         $qbService->syncVendorInvoiceToQB($vInvoice);
     }

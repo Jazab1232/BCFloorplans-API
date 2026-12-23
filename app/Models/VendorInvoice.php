@@ -40,6 +40,7 @@ class VendorInvoice extends Model
         'quickbooks_bill_id',
         'quickbooks_bill_payment_id',
         'quickbooks_synced_at',
+        'quickbooks_sync_skipped_at',
     ];
 
     protected $casts = [
@@ -52,6 +53,7 @@ class VendorInvoice extends Model
         'cycle_end' => 'date',
         'paid_at' => 'datetime',
         'quickbooks_synced_at' => 'datetime',
+        'quickbooks_sync_skipped_at' => 'datetime',
         'vendor_details' => 'array',
         'org_details' => 'array',
         'tax_details' => 'array',

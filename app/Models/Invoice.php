@@ -37,6 +37,7 @@ class Invoice extends Model
         'created_by',
         'quickbooks_invoice_id',
         'quickbooks_synced_at',
+        'quickbooks_sync_skipped_at',
     ];
 
     protected $casts = [
@@ -50,6 +51,7 @@ class Invoice extends Model
         'issued_at' => 'datetime',
         'paid_at' => 'datetime',
         'quickbooks_synced_at' => 'datetime',
+        'quickbooks_sync_skipped_at' => 'datetime',
         'split_details' => 'array',
         'tax_details' => 'array',
     ];
