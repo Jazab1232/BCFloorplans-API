@@ -1704,6 +1704,148 @@ class Invoice extends Model
             || str_starts_with($this->notes ?? '', 'Late Reschedule Fee');
     }
 
+    /**
+     * Carry over any unpaid standalone Late Cancellation Fee invoices for this order's agent
+     * onto the new order's Consolidated (Main) Invoice, referencing the original order & invoice number.
+     */
+    public static function carryOverPendingCancellationFees(Order $order): void
+    {
+        if (!$order->agent_id) {
+            return;
+        }
+
+        $mainInvoice = static::withoutGlobalScopes()
+            ->where('order_id', $order->id)
+            ->whereIn('status', ['draft', 'issued'])
+            ->where(function ($q) {
+                $q->where('agent_type', 'primary')->orWhereNull('agent_type');
+            })
+            ->where(function ($q) {
+                $q->where('notes', 'like', 'Consolidated%')
+                  ->orWhere('notes', 'like', 'Add-on Service Invoice%');
+            })
+            ->orderBy('id', 'asc')
+            ->first();
+
+        if (!$mainInvoice) {
+            return;
+        }
+
+        $pendingFeeInvoices = static::withoutGlobalScopes()
+            ->with('items')
+            ->where('agent_id', $order->agent_id)
+            ->where('order_id', '!=', $order->id)
+            ->where('notes', 'like', 'Late Cancellation Fee%')
+            ->whereIn('status', ['issued', 'partially_paid'])
+            ->whereColumn('paid_amount', '<', 'total')
+            ->get();
+
+        $addedAny = false;
+        foreach ($pendingFeeInvoices as $feeInvoice) {
+            $firstItem = $feeInvoice->items->first();
+            $feeMeta = is_array($firstItem?->meta) ? $firstItem->meta : [];
+
+            // Skip if already carried over to another active order
+            if (!empty($feeMeta['carried_over_to_order_id'])) {
+                continue;
+            }
+
+            // Skip if already mirrored on this main invoice
+            $existsOnMain = $mainInvoice->items()
+                ->where('is_extra', true)
+                ->where('meta->linked_fee_invoice_id', $feeInvoice->id)
+                ->exists();
+            if ($existsOnMain) {
+                continue;
+            }
+
+            $remaining = round(max(0.0, (float) $feeInvoice->subtotal - (float) $feeInvoice->paid_amount), 2);
+            if ($remaining <= 0) {
+                continue;
+            }
+
+            $sourceOrderId = $feeMeta['source_order_id'] ?? $feeInvoice->order_id;
+            $description = "Late Cancellation Fee (from Order #{$sourceOrderId} — {$feeInvoice->invoice_number})";
+
+            $mainInvoice->items()->create([
+                'order_service_id' => null,
+                'description' => $description,
+                'quantity' => 1,
+                'unit_price' => $remaining,
+                'amount' => $remaining,
+                'is_extra' => true,
+                'gst_enabled' => true,
+                'pst_enabled' => false,
+                'meta' => [
+                    'type' => 'carried_cancellation_fee',
+                    'linked_fee_invoice_id' => $feeInvoice->id,
+                    'source_order_id' => $sourceOrderId,
+                    'source_invoice_number' => $feeInvoice->invoice_number,
+                ],
+            ]);
+
+            if ($firstItem) {
+                $feeMeta['carried_over_to_order_id'] = $order->id;
+                $firstItem->update(['meta' => $feeMeta]);
+            }
+
+            $addedAny = true;
+        }
+
+        if ($addedAny) {
+            $mainInvoice->recalculateTotals();
+        }
+    }
+
+    /**
+     * Keep linked standalone Late Cancellation Fee invoices and mirrored Main Invoice line items in sync when either is paid.
+     */
+    public static function syncLinkedCancellationFeesOnPayment(Invoice $paidInvoice): void
+    {
+        if ($paidInvoice->status !== 'paid') {
+            return;
+        }
+
+        $paidInvoice->loadMissing('items');
+
+        if ($paidInvoice->isAppointmentFee()) {
+            // Standalone fee invoice was paid -> remove mirrored line item from any unpaid main invoice
+            $mirroredItems = InvoiceItem::where('is_extra', true)
+                ->where('meta->linked_fee_invoice_id', $paidInvoice->id)
+                ->get();
+
+            foreach ($mirroredItems as $mirrored) {
+                $targetInvoice = static::withoutGlobalScopes()->find($mirrored->invoice_id);
+                if (!$targetInvoice || $targetInvoice->status === 'paid' || $targetInvoice->status === 'void') {
+                    continue;
+                }
+                $mirrored->delete();
+                $targetInvoice->recalculateTotals();
+            }
+            return;
+        }
+
+        // Main/consolidated invoice was paid -> mark every linked standalone fee invoice as settled/paid
+        foreach ($paidInvoice->items as $item) {
+            $meta = is_array($item->meta) ? $item->meta : [];
+            if (
+                in_array($meta['type'] ?? null, ['late_cancellation_fee', 'carried_cancellation_fee'], true)
+                && !empty($meta['linked_fee_invoice_id'])
+            ) {
+                $feeInv = static::withoutGlobalScopes()->find($meta['linked_fee_invoice_id']);
+                if ($feeInv && $feeInv->status !== 'paid') {
+                    $note = trim(($feeInv->notes ?? '') . " [Settled via {$paidInvoice->invoice_number}]");
+                    $feeInv->update([
+                        'status' => 'paid',
+                        'paid_amount' => $feeInv->total,
+                        'paid_at' => now(),
+                        'notes' => $note,
+                    ]);
+                }
+            }
+        }
+    }
+
     public static function syncOrderInvoices(Order $order)
     {
         $order->load(['services.option', 'services.service', 'areas']);
@@ -1744,7 +1886,7 @@ class Invoice extends Model
             }
             $svcId = $invDistinctSvcIds->first();
             $customSum = $inv->items
-                ->filter(fn($item) => ($item->meta['type'] ?? null) === 'manual_custom')
+                ->filter(fn($item) => in_array($item->meta['type'] ?? null, ['manual_custom', 'late_reschedule_fee'], true))
                 ->sum(fn($item) => (float)$item->amount);
             if ($customSum != 0.0) {
                 $agentKey = (string)($inv->agent_id ?? 'default');
@@ -1837,6 +1979,10 @@ class Invoice extends Model
                     ->where('is_extra', true)
                     ->whereNotNull('order_service_id')
                     ->whereNotIn('order_service_id', $allOrderServiceIds)
+                    ->where(function ($q) {
+                        $q->whereNull('meta')
+                          ->orWhereNotIn('meta->type', ['late_reschedule_fee', 'late_cancellation_fee', 'carried_cancellation_fee']);
+                    })
                     ->delete();
                 $hasChanged = $hasChanged || $removedExtras > 0;
 

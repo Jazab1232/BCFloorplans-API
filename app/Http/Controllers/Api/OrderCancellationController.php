@@ -285,6 +285,7 @@ class OrderCancellationController extends Controller
             if ($isFree || $cancellationFee === 0.0) {
                 foreach ($invoices as $invoice) {
                     if ($invoice->paid_amount <= 0 && $invoice->status !== 'paid') {
+                        $this->releaseCarriedFeesFromInvoice($invoice);
                         $invoice->update(['status' => 'void']);
                         if ($invoice->quickbooks_invoice_id) {
                             SyncVoidInvoiceToQuickBooks::dispatch($invoice->id, $invoice->quickbooks_invoice_id);
@@ -299,14 +300,15 @@ class OrderCancellationController extends Controller
             } else {
                 if ($netPaid <= 0.0) {
                     foreach ($invoices as $invoice) {
+                        $this->releaseCarriedFeesFromInvoice($invoice);
                         $invoice->update(['status' => 'void']);
                         if ($invoice->quickbooks_invoice_id) {
                             SyncVoidInvoiceToQuickBooks::dispatch($invoice->id, $invoice->quickbooks_invoice_id);
                         }
                     }
 
-                    $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
-                    $this->createLateFeeInvoice($order, $cancellationFee, $feePercentage);
+                    $feeConfig = self::resolveFeeConfig($portalSettings, 'cancellation');
+                    $this->createLateFeeInvoice($order, $cancellationFee, $feeConfig['value'], null, 'Late Cancellation Fee', $feeConfig['type']);
                 } else {
                     $refundAmount = round($netPaid - $cancellationFee, 2);
 
@@ -510,8 +512,8 @@ class OrderCancellationController extends Controller
                         }
 
                         // Create new late fee invoice
-                        $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
-                        $this->createLateFeeInvoice($order, $cancellationFee, $feePercentage, $orderService);
+                        $feeConfig = self::resolveFeeConfig($portalSettings, 'cancellation');
+                        $createdFeeInvoice = $this->createLateFeeInvoice($order, $cancellationFee, $feeConfig['value'], $orderService, 'Late Cancellation Fee', $feeConfig['type']);
                     } else {
                         // Proportional refund on paid invoice
                         $refundAmount = round($netPaid - $cancellationFee, 2);
@@ -526,8 +528,8 @@ class OrderCancellationController extends Controller
                     ->selectRaw('COALESCE(SUM(paid_amount - refunded_amount), 0) as net_paid')
                     ->value('net_paid'), 2);
                 if ($orderNetPaid <= 0.0) {
-                    $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
-                    $this->createLateFeeInvoice($order, $cancellationFee, $feePercentage, $orderService);
+                    $feeConfig = self::resolveFeeConfig($portalSettings, 'cancellation');
+                    $createdFeeInvoice = $this->createLateFeeInvoice($order, $cancellationFee, $feeConfig['value'], $orderService, 'Late Cancellation Fee', $feeConfig['type']);
                 }
             }
 
@@ -546,6 +548,12 @@ class OrderCancellationController extends Controller
             // Sync main (consolidated) invoices (removes cancelled service from consolidated invoices)
             Invoice::syncOrderInvoices($order);
 
+            // If a standalone late cancellation fee invoice was created and other active services remain,
+            // also mirror it onto the active unpaid consolidated (main) invoice so paying the full order invoice clears it.
+            if (isset($createdFeeInvoice) && $createdFeeInvoice instanceof Invoice && $hasOtherActiveServices) {
+                $this->mirrorCancellationFeeToMainInvoice($order, $createdFeeInvoice, $orderService, $portalSettings);
+            }
+
             // If no more active services exist, cancel the entire order
             $remainingActiveServicesCount = OrderService::where('order_id', $order->id)
                 ->where(function ($query) {
@@ -553,6 +561,15 @@ class OrderCancellationController extends Controller
                 })
                 ->count();
             if ($remainingActiveServicesCount === 0) {
+                // Release any carried-over fees on voided/unpaid main invoices so they roll forward to the next order
+                $orderMainInvoices = Invoice::where('order_id', $order->id)
+                    ->whereNotIn('status', ['paid', 'refunded'])
+                    ->with('items')
+                    ->get();
+                foreach ($orderMainInvoices as $inv) {
+                    $this->releaseCarriedFeesFromInvoice($inv);
+                }
+
                 $order->update([
                     'order_status' => 'Cancelled',
                     'cancelled_at' => now(),
@@ -631,12 +648,61 @@ class OrderCancellationController extends Controller
         }
     }
 
+    public static function resolveFeeConfig(array $portalSettings, string $prefix = 'cancellation'): array
+    {
+        if ($prefix === 'reschedule') {
+            $type = ($portalSettings['reschedule_fee_type'] ?? 'percentage') === 'amount' ? 'amount' : 'percentage';
+            if ($type === 'amount') {
+                $value = (float) ($portalSettings['reschedule_fee_amount'] ?? 0);
+            } else {
+                $value = (float) ($portalSettings['reschedule_fee_percentage'] ?? $portalSettings['reschedule_fee_amount'] ?? $portalSettings['cancellation_fee_percentage'] ?? 25.0);
+            }
+            return [
+                'type' => $type,
+                'value' => max(0.0, $value),
+                'threshold_hours' => (int) ($portalSettings['reschedule_threshold_hours'] ?? $portalSettings['cancellation_threshold_hours'] ?? 24),
+                'allow_after_threshold' => (bool) ($portalSettings['allow_reschedule_after_threshold'] ?? true),
+            ];
+        }
+
+        $type = ($portalSettings['cancellation_fee_type'] ?? 'percentage') === 'amount' ? 'amount' : 'percentage';
+        if ($type === 'amount') {
+            $value = (float) ($portalSettings['cancellation_fee_amount'] ?? 0);
+        } else {
+            $value = (float) ($portalSettings['cancellation_fee_percentage'] ?? $portalSettings['cancellation_fee_amount'] ?? 25.0);
+        }
+        return [
+            'type' => $type,
+            'value' => max(0.0, $value),
+            'threshold_hours' => (int) ($portalSettings['cancellation_threshold_hours'] ?? 24),
+            'allow_after_threshold' => (bool) ($portalSettings['allow_cancel_after_threshold'] ?? true),
+        ];
+    }
+
+    public static function calculatePolicyFee(float $baseAmount, string $type, float $value): float
+    {
+        if ($value <= 0 || $baseAmount <= 0) {
+            return 0.0;
+        }
+        $fee = $type === 'amount'
+            ? $value
+            : ($baseAmount * $value) / 100.0;
+        return round($fee, 2);
+    }
+
     protected function getPortalSettings(?string $orgUuid, $user): array
     {
         $defaults = [
             'cancellation_threshold_hours' => 24,
             'cancellation_fee_percentage' => 25.00,
-            'allow_cancel_after_threshold' => true
+            'cancellation_fee_type' => 'percentage',
+            'cancellation_fee_amount' => 25.00,
+            'allow_cancel_after_threshold' => true,
+            'reschedule_threshold_hours' => 24,
+            'reschedule_fee_percentage' => 25.00,
+            'reschedule_fee_type' => 'percentage',
+            'reschedule_fee_amount' => 25.00,
+            'allow_reschedule_after_threshold' => true,
         ];
 
         try {
@@ -704,8 +770,8 @@ class OrderCancellationController extends Controller
                 } else {
                     $canCancel = true;
                     $isFree = false;
-                    $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
-                    $cancellationFee = round(($order->amount * $feePercentage) / 100, 2);
+                    $feeConfig = self::resolveFeeConfig($portalSettings, 'cancellation');
+                    $cancellationFee = self::calculatePolicyFee((float) $order->amount, $feeConfig['type'], $feeConfig['value']);
                 }
             }
         }
@@ -760,8 +826,8 @@ class OrderCancellationController extends Controller
                 } else {
                     $canCancel = true;
                     $isFree = false;
-                    $feePercentage = (float) ($portalSettings['cancellation_fee_percentage'] ?? 25.0);
-                    $cancellationFee = round(($orderService->amount * $feePercentage) / 100, 2);
+                    $feeConfig = self::resolveFeeConfig($portalSettings, 'cancellation');
+                    $cancellationFee = self::calculatePolicyFee((float) $orderService->amount, $feeConfig['type'], $feeConfig['value']);
                 }
             }
         }
@@ -772,7 +838,7 @@ class OrderCancellationController extends Controller
     /**
      * Create an issued Late Cancellation Fee invoice for an order or single service.
      */
-    public function createLateFeeInvoice(Order $order, float $cancellationFee, float $feePercentage, ?OrderService $orderService = null, string $label = 'Late Cancellation Fee'): Invoice
+    public function createLateFeeInvoice(Order $order, float $cancellationFee, float $feeValue, ?OrderService $orderService = null, string $label = 'Late Cancellation Fee', string $feeType = 'percentage'): Invoice
     {
         $province = $order->agent->headquarter_province ?? $order->property->province ?? 'ON';
         $taxInfo = (new InvoiceController)->getCanadaTaxRate($province);
@@ -800,11 +866,14 @@ class OrderCancellationController extends Controller
         ]);
 
         $serviceName = $orderService?->service?->name;
+        $feeDetailLabel = $feeType === 'amount'
+            ? '$' . number_format($feeValue, 2) . ' flat fee'
+            : ($orderService ? "{$feeValue}% of service subtotal" : "{$feeValue}% of subtotal");
         $description = $orderService
             ? ($serviceName
-                ? "{$label} - {$serviceName} ({$feePercentage}% of service subtotal)"
-                : "{$label} ({$feePercentage}% of service subtotal)")
-            : "{$label} ({$feePercentage}% of subtotal)";
+                ? "{$label} - {$serviceName} ({$feeDetailLabel})"
+                : "{$label} ({$feeDetailLabel})")
+            : "{$label} ({$feeDetailLabel})";
 
         $feeInvoice->items()->create([
             'order_service_id' => $orderService?->id,
@@ -812,9 +881,96 @@ class OrderCancellationController extends Controller
             'quantity' => 1,
             'unit_price' => $cancellationFee,
             'amount' => $cancellationFee,
+            'meta' => [
+                'type' => str_contains(strtolower($label), 'reschedule') ? 'late_reschedule_fee' : 'late_cancellation_fee',
+                'fee_type' => $feeType,
+                'fee_value' => $feeValue,
+                'source_order_id' => $order->id,
+                'carried_over_to_order_id' => null,
+            ],
         ]);
 
         return $feeInvoice;
+    }
+
+    /**
+     * Mirror a standalone Late Cancellation Fee invoice onto the order's active unpaid Consolidated invoice
+     * so paying the full order invoice also settles the fee.
+     */
+    protected function mirrorCancellationFeeToMainInvoice(Order $order, Invoice $feeInvoice, ?OrderService $orderService, array $portalSettings): void
+    {
+        $mainInvoice = Invoice::where('order_id', $order->id)
+            ->whereIn('status', ['draft', 'issued'])
+            ->where(function ($q) {
+                $q->where('agent_type', 'primary')->orWhereNull('agent_type');
+            })
+            ->where(function ($q) {
+                $q->where('notes', 'like', 'Consolidated%')
+                  ->orWhere('notes', 'like', 'Add-on Service Invoice%');
+            })
+            ->orderBy('id', 'asc')
+            ->first();
+
+        if (!$mainInvoice || $mainInvoice->id === $feeInvoice->id) {
+            return;
+        }
+
+        // Prevent duplicate mirror
+        $alreadyMirrored = $mainInvoice->items()
+            ->where('is_extra', true)
+            ->where('meta->linked_fee_invoice_id', $feeInvoice->id)
+            ->exists();
+        if ($alreadyMirrored) {
+            return;
+        }
+
+        $feeItem = $feeInvoice->items()->first();
+        $description = $feeItem?->description ?? "Late Cancellation Fee (Order #{$order->id})";
+        $amount = (float) $feeInvoice->subtotal;
+        if ($amount <= 0) {
+            return;
+        }
+
+        $mainInvoice->items()->create([
+            'order_service_id' => null,
+            'description' => $description,
+            'quantity' => 1,
+            'unit_price' => $amount,
+            'amount' => $amount,
+            'is_extra' => true,
+            'gst_enabled' => true,
+            'pst_enabled' => false,
+            'meta' => [
+                'type' => 'late_cancellation_fee',
+                'linked_fee_invoice_id' => $feeInvoice->id,
+                'source_order_id' => $order->id,
+                'source_order_service_id' => $orderService?->id,
+            ],
+        ]);
+
+        $mainInvoice->recalculateTotals();
+    }
+
+    /**
+     * When an invoice containing carried-over cancellation fees is voided/cancelled,
+     * clear carried_over_to_order_id on the original fee invoice so it rolls forward to the agent's next order.
+     */
+    protected function releaseCarriedFeesFromInvoice(Invoice $invoice): void
+    {
+        $invoice->loadMissing('items');
+        foreach ($invoice->items as $item) {
+            $meta = is_array($item->meta) ? $item->meta : [];
+            if (($meta['type'] ?? null) === 'carried_cancellation_fee' && !empty($meta['linked_fee_invoice_id'])) {
+                $originalFeeInv = Invoice::withoutGlobalScopes()->with('items')->find($meta['linked_fee_invoice_id']);
+                if ($originalFeeInv && $originalFeeInv->status !== 'paid') {
+                    foreach ($originalFeeInv->items as $feeItem) {
+                        $feeMeta = is_array($feeItem->meta) ? $feeItem->meta : [];
+                        $feeMeta['carried_over_to_order_id'] = null;
+                        $feeItem->update(['meta' => $feeMeta]);
+                    }
+                }
+            }
+        }
     }
 
     /**

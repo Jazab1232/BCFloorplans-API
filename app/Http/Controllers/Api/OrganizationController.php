@@ -137,6 +137,22 @@ class OrganizationController extends Controller
             $organization = DB::transaction(function () use ($data) {
                 $org = Organization::create($data);
 
+                // Initialize default travel settings in portal_settings
+                app(\App\Services\SettingsService::class)->set(
+                    $org->uuid,
+                    'portal_settings',
+                    [
+                        'allow_vendors_edit_commute_settings' => false,
+                        'restrict_home_commute' => true,
+                        'default_home_commute_minutes' => 60,
+                        'max_home_commute_minutes' => 120,
+                        'restrict_booking_commute' => true,
+                        'default_commute_minutes' => 60,
+                        'max_commute_minutes' => 120,
+                    ],
+                    auth()->user()?->uuid
+                );
+
                 // Link owner user if provided
                 if (!empty($data['owner_user_id'])) {
                     User::where('id', $data['owner_user_id'])

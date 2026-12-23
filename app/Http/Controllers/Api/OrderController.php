@@ -859,6 +859,7 @@ class OrderController extends Controller
             // Auto-generate invoices (Consolidated + Individual)
             try {
                 Invoice::generateForOrder($order);
+                Invoice::carryOverPendingCancellationFees($order);
             } catch (\Throwable $e) {
                 Log::error('Failed to auto-generate invoices for order ' . $order->uuid . ': ' . $e->getMessage());
                 // Non-blocking for the order creation response
@@ -1159,7 +1160,11 @@ class OrderController extends Controller
         }
 
         $rescheduleFee = 0.0;
-        $reschedulePercentage = 0.0;
+        $rescheduleFeeValue = 0.0;
+        $rescheduleFeeType = 'percentage';
+        $rescheduledServices = [];
+        $rescheduleThresholdHours = 24;
+        $isAdminUser = $authUser instanceof \App\Models\User;
         if (($authUser instanceof \App\Models\Agent || $authUser instanceof \App\Models\SubAccount) && $request->filled('services')) {
             $retainedServiceUuids = array_column($request->services, 'uuid');
             if ($order->services->contains(fn ($service) => $service->status !== 'cancelled'
@@ -1182,8 +1187,10 @@ class OrderController extends Controller
                     'message' => 'Use Cancel Service to remove an existing appointment.',
                 ], 422);
             }
+        }
 
-            [$rescheduleFee, $reschedulePercentage, $rescheduleError, $rescheduledServices, $rescheduleThresholdHours] = $this->quoteRescheduleFee($order, $request->slots);
+        if (is_array($request->input('slots')) && !($isAdminUser && $request->boolean('waive_reschedule_fee'))) {
+            [$rescheduleFee, $rescheduleFeeValue, $rescheduleError, $rescheduledServices, $rescheduleThresholdHours, $rescheduleFeeType] = $this->quoteRescheduleFee($order, $request->slots, $isAdminUser);
             if ($rescheduleError !== null) {
                 DB::rollBack();
                 return response()->json(['success' => false, 'message' => $rescheduleError], 422);
@@ -1195,7 +1202,9 @@ class OrderController extends Controller
                     'success' => false,
                     'message' => 'Confirm the late rescheduling fee before changing the appointment.',
                     'reschedule_fee_cents' => $feeCents,
-                    'reschedule_fee_percentage' => $reschedulePercentage,
+                    'reschedule_fee_percentage' => $rescheduleFeeType === 'percentage' ? $rescheduleFeeValue : null,
+                    'reschedule_fee_type' => $rescheduleFeeType,
+                    'reschedule_fee_value' => $rescheduleFeeValue,
                     'reschedule_threshold_hours' => $rescheduleThresholdHours,
                     'rescheduled_services' => $rescheduledServices,
                 ], 409);
@@ -1563,12 +1572,20 @@ class OrderController extends Controller
 
         if ($rescheduleFee > 0) {
             if (!empty($rescheduledServices)) {
-                app(OrderCancellationController::class)->createLateRescheduleFeeInvoice(
-                    $order, $rescheduledServices, $reschedulePercentage
+                $this->applyRescheduleFeeToServiceInvoices(
+                    $order,
+                    $rescheduledServices,
+                    $rescheduleFeeType,
+                    $rescheduleFeeValue
                 );
             } else {
                 app(OrderCancellationController::class)->createLateFeeInvoice(
-                    $order, $rescheduleFee, $reschedulePercentage, null, 'Late Reschedule Fee'
+                    $order,
+                    $rescheduleFee,
+                    $rescheduleFeeValue,
+                    null,
+                    'Late Reschedule Fee',
+                    $rescheduleFeeType
                 );
             }
         }
@@ -2236,15 +2253,18 @@ private function processServices($order, array $incomingServices): array
 //         'vendor_uuids' => array_unique($vendorUuids),
 //     ];
 // }
-private function quoteRescheduleFee(Order $order, array $incomingSlots): array
+private function quoteRescheduleFee(Order $order, array $incomingSlots, bool $isAdmin = false): array
 {
     try {
         $settings = app(\App\Services\SettingsService::class)->get($order->organization?->uuid, 'portal_settings');
     } catch (\App\Exceptions\SettingNotFoundException) {
         $settings = [];
     }
-    $percentage = (float) ($settings['cancellation_fee_percentage'] ?? 25);
-    $hours = (int) ($settings['cancellation_threshold_hours'] ?? 24);
+    $feeConfig = OrderCancellationController::resolveFeeConfig($settings, 'reschedule');
+    $feeType = $feeConfig['type'];
+    $feeValue = $feeConfig['value'];
+    $hours = $feeConfig['threshold_hours'];
+    $allowAfterThreshold = $feeConfig['allow_after_threshold'];
     $chargedServiceIds = [];
     $slotChangesByServiceId = [];
 
@@ -2271,13 +2291,16 @@ private function quoteRescheduleFee(Order $order, array $incomingSlots): array
         );
         $start = Carbon::parse(Carbon::parse($slot->date)->toDateString() . ' ' . $slot->start_time, $timezone);
         $now = Carbon::now($timezone);
-        if ($now->gte($start) || $order->services->contains(
+        if (!$isAdmin && ($now->gte($start) || $order->services->contains(
             fn ($service) => $service->service_id === $slot->service_id && $service->is_completed
-        )) {
-            return [0.0, $percentage, 'Past or completed appointments require an administrator to reschedule.', [], $hours];
+        ))) {
+            return [0.0, $feeValue, 'Past or completed appointments require an administrator to reschedule.', [], $hours, $feeType];
         }
 
         if ($now->gte($start->copy()->subHours($hours))) {
+            if (!$isAdmin && !$allowAfterThreshold) {
+                return [0.0, $feeValue, 'Rescheduling is no longer available within the reschedule window.', [], $hours, $feeType];
+            }
             $chargedServiceIds[] = $slot->service_id;
             $nextSlot = $matchingSlots->first();
             $slotChangesByServiceId[$slot->service_id] ??= [
@@ -2294,15 +2317,19 @@ private function quoteRescheduleFee(Order $order, array $incomingSlots): array
         ->whereIn('service_id', array_unique($chargedServiceIds))
         ->filter(fn ($service) => $service->status !== 'cancelled' && !$service->is_completed);
 
-    $subtotal = $chargedServices->sum('amount');
-    $rescheduledServices = $chargedServices->map(function ($service) use ($percentage, $slotChangesByServiceId) {
+    $totalFee = 0.0;
+    $rescheduledServices = $chargedServices->map(function ($service) use ($feeType, $feeValue, $slotChangesByServiceId, &$totalFee) {
         $change = $slotChangesByServiceId[$service->service_id] ?? [];
         $amount = (float) $service->amount;
+        $serviceFee = OrderCancellationController::calculatePolicyFee($amount, $feeType, $feeValue);
+        $totalFee += $serviceFee;
         return [
             'service_uuid' => $service->uuid,
             'service_name' => $service->custom ?: ($change['service_name'] ?? 'Service'),
             'service_amount' => round($amount, 2),
-            'fee_cents' => (int) round($amount * $percentage),
+            'fee_cents' => (int) round($serviceFee * 100),
+            'fee_type' => $feeType,
+            'fee_value' => $feeValue,
             'old_date' => $change['old_date'] ?? null,
             'old_start_time' => $change['old_start_time'] ?? null,
             'new_date' => $change['new_date'] ?? null,
@@ -2310,7 +2337,116 @@ private function quoteRescheduleFee(Order $order, array $incomingSlots): array
         ];
     })->values()->all();
 
-    return [round($subtotal * $percentage / 100, 2), $percentage, null, $rescheduledServices, $hours];
+    return [round($totalFee, 2), $feeValue, null, $rescheduledServices, $hours, $feeType];
+}
+
+/**
+ * Attach late reschedule fees directly to each service's unpaid invoice (no new invoice created).
+ * Only falls back to creating a standalone fee invoice if that service's invoice is already paid.
+ */
+private function applyRescheduleFeeToServiceInvoices(Order $order, array $rescheduledServices, string $feeType, float $feeValue): void
+{
+    $orderServicesByUuid = $order->services()->with('service')->get()->keyBy('uuid');
+    $fallbackServices = [];
+
+    foreach ($rescheduledServices as $detail) {
+        $orderService = $orderServicesByUuid->get($detail['service_uuid'] ?? null);
+        $itemAmount = round(((int) ($detail['fee_cents'] ?? 0)) / 100, 2);
+        if (!$orderService || $itemAmount <= 0) {
+            continue;
+        }
+
+        $serviceName = $detail['service_name'] ?? $orderService->service?->name ?? 'Service';
+        $feeDetailLabel = $feeType === 'amount'
+            ? '$' . number_format($feeValue, 2) . ' flat fee'
+            : "{$feeValue}% of service subtotal";
+        $scheduleNote = (!empty($detail['old_date']) && !empty($detail['new_date']))
+            ? " [{$detail['old_date']} {$detail['old_start_time']} -> {$detail['new_date']} {$detail['new_start_time']}]"
+            : '';
+        $description = "Late Reschedule Fee - {$serviceName} ({$feeDetailLabel}){$scheduleNote}";
+
+        $serviceInvoice = Invoice::where('order_id', $order->id)
+            ->whereIn('status', ['draft', 'issued'])
+            ->where('notes', 'like', 'Service Invoice:%')
+            ->where(function ($q) {
+                $q->where('agent_type', 'primary')->orWhereNull('agent_type');
+            })
+            ->whereHas('items', function ($q) use ($orderService) {
+                $q->where('order_service_id', $orderService->id)->where('is_extra', false);
+            })
+            ->first();
+
+        if ($serviceInvoice) {
+            $serviceInvoice->items()->create([
+                'order_service_id' => $orderService->id,
+                'description' => $description,
+                'quantity' => 1,
+                'unit_price' => $itemAmount,
+                'amount' => $itemAmount,
+                'is_extra' => true,
+                'gst_enabled' => true,
+                'pst_enabled' => false,
+                'meta' => [
+                    'type' => 'late_reschedule_fee',
+                    'fee_type' => $feeType,
+                    'fee_value' => $feeValue,
+                    'rescheduled_at' => now()->toIso8601String(),
+                    'old_date' => $detail['old_date'] ?? null,
+                    'old_start_time' => $detail['old_start_time'] ?? null,
+                    'new_date' => $detail['new_date'] ?? null,
+                    'new_start_time' => $detail['new_start_time'] ?? null,
+                ],
+            ]);
+            $serviceInvoice->recalculateTotals();
+            Invoice::syncOrderInvoices($order);
+        } else {
+            // Check if there is an active unpaid consolidated invoice (e.g. single-service order without separate service invoice)
+            $mainInvoice = Invoice::where('order_id', $order->id)
+                ->whereIn('status', ['draft', 'issued'])
+                ->where(function ($q) {
+                    $q->where('agent_type', 'primary')->orWhereNull('agent_type');
+                })
+                ->where(function ($q) {
+                    $q->where('notes', 'like', 'Consolidated%')
+                      ->orWhere('notes', 'like', 'Add-on Service Invoice%');
+                })
+                ->orderBy('id', 'asc')
+                ->first();
+
+            if ($mainInvoice) {
+                $mainInvoice->items()->create([
+                    'order_service_id' => $orderService->id,
+                    'description' => $description,
+                    'quantity' => 1,
+                    'unit_price' => $itemAmount,
+                    'amount' => $itemAmount,
+                    'is_extra' => true,
+                    'gst_enabled' => true,
+                    'pst_enabled' => false,
+                    'meta' => [
+                        'type' => 'late_reschedule_fee',
+                        'fee_type' => $feeType,
+                        'fee_value' => $feeValue,
+                        'rescheduled_at' => now()->toIso8601String(),
+                        'old_date' => $detail['old_date'] ?? null,
+                        'old_start_time' => $detail['old_start_time'] ?? null,
+                        'new_date' => $detail['new_date'] ?? null,
+                        'new_start_time' => $detail['new_start_time'] ?? null,
+                    ],
+                ]);
+                $mainInvoice->recalculateTotals();
+            } else {
+                // Service invoice already paid — fall back to standalone fee invoice
+                $fallbackServices[] = $detail;
+            }
+        }
+    }
+
+    if (!empty($fallbackServices)) {
+        app(OrderCancellationController::class)->createLateRescheduleFeeInvoice(
+            $order, $fallbackServices, $feeValue
+        );
+    }
 }
 
 private function processSlots($order, array $incomingSlots): array
@@ -5476,6 +5612,38 @@ private function createOrderNotification($order, array $changes)
                 ], 400);
             }
 
+            // Check reschedule fee policy for calendar slot updates (unless waived by admin)
+            $rescheduleFee = 0.0;
+            $rescheduleFeeValue = 0.0;
+            $rescheduleFeeType = 'percentage';
+            $rescheduledServices = [];
+            if (!$request->boolean('waive_reschedule_fee')) {
+                $order->loadMissing(['slots.service', 'slots.vendor.workHours', 'services.service', 'property', 'organization']);
+                $incomingSlots = [[
+                    'uuid' => $slot->uuid,
+                    'service_id' => $service->uuid,
+                    'date' => $request->date,
+                    'start_time' => $request->start_time,
+                ]];
+                [$rescheduleFee, $rescheduleFeeValue, $rescheduleError, $rescheduledServices, $rescheduleThresholdHours, $rescheduleFeeType] = $this->quoteRescheduleFee($order, $incomingSlots, true);
+                if ($rescheduleError !== null) {
+                    return response()->json(['success' => false, 'message' => $rescheduleError], 422);
+                }
+                $feeCents = (int) round($rescheduleFee * 100);
+                if ($feeCents > 0 && (int) $request->input('accepted_reschedule_fee_cents', 0) !== $feeCents) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Confirm the late rescheduling fee before changing the appointment.',
+                        'reschedule_fee_cents' => $feeCents,
+                        'reschedule_fee_percentage' => $rescheduleFeeType === 'percentage' ? $rescheduleFeeValue : null,
+                        'reschedule_fee_type' => $rescheduleFeeType,
+                        'reschedule_fee_value' => $rescheduleFeeValue,
+                        'reschedule_threshold_hours' => $rescheduleThresholdHours,
+                        'rescheduled_services' => $rescheduledServices,
+                    ], 409);
+                }
+            }
+
             // Capture previous slot details prior to updating
             $oldVendorId = $slot->vendor_id;
             $oldDate = $slot->date;
@@ -5505,6 +5673,16 @@ private function createOrderNotification($order, array $changes)
             $orderService->vendor_id = $vendor->uuid;
             $orderService->service_id = $service->id;
             $orderService->save();
+
+            // Apply late reschedule fee to the service's invoice if applicable
+            if ($rescheduleFee > 0 && !empty($rescheduledServices)) {
+                $this->applyRescheduleFeeToServiceInvoices(
+                    $order,
+                    $rescheduledServices,
+                    $rescheduleFeeType,
+                    $rescheduleFeeValue
+                );
+            }
 
             // Email notifications for vendor on slot change
             if (!$request->boolean('suppress_email') && !$request->boolean('skip_email')) {

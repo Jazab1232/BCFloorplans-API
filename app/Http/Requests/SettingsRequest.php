@@ -272,8 +272,15 @@ protected function tourSettings(): array
             'value.other_areas_rate_per_sq_ft' => 'nullable|numeric|min:0',
             'value.other_areas_enable_allowance' => 'nullable|boolean',
             'value.cancellation_threshold_hours' => 'required|integer|min:0|max:720',
-            'value.cancellation_fee_percentage' => 'required|numeric|min:0|max:100',
+            'value.cancellation_fee_percentage' => 'nullable|numeric|min:0|max:100',
+            'value.cancellation_fee_type' => 'nullable|in:percentage,amount',
+            'value.cancellation_fee_amount' => 'nullable|numeric|min:0',
             'value.allow_cancel_after_threshold' => 'required|boolean',
+            'value.allow_reschedule_after_threshold' => 'nullable|boolean',
+            'value.reschedule_threshold_hours' => 'nullable|integer|min:0|max:720',
+            'value.reschedule_fee_type' => 'nullable|in:percentage,amount',
+            'value.reschedule_fee_percentage' => 'nullable|numeric|min:0|max:100',
+            'value.reschedule_fee_amount' => 'nullable|numeric|min:0',
         ];
     }
 
