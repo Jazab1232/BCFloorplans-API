@@ -233,10 +233,14 @@
         }
 
         .items-table td {
-            padding: 12px 10px;
-            border-bottom: 1px solid #F3F4F6;
+            padding: 13px 10px;
+            border-bottom: 1px solid #E5E7EB;
             font-size: 12px;
             vertical-align: top;
+        }
+
+        .items-table tbody tr:nth-child(even) {
+            background-color: #F9FAFB;
         }
 
         .item-name {
@@ -633,6 +637,32 @@
             @forelse($invoice->items as $item)
                 @php
                     $serviceTitle = $item->orderService?->service?->name ?? $item->description ?? 'Service Item';
+                    $productOption = empty($item->is_extra) ? $item->orderService?->option : null;
+                    $optionTitle = $productOption?->title;
+                    $optionQty = $productOption?->quantity;
+                    $optionSqFtRange = $productOption?->sq_ft_range;
+                    $optionSqFtRate = (float)($productOption?->sq_ft_rate ?? 0);
+                    $svcLower = strtolower($serviceTitle);
+                    $isSqFtService = $productOption && (
+                        !empty($optionSqFtRange) ||
+                        $optionSqFtRate > 0 ||
+                        str_contains($svcLower, 'floor plan') ||
+                        str_contains($svcLower, 'floorplan') ||
+                        str_contains($svcLower, 'matterport')
+                    );
+                    $propertySqFt = (float)($item->property_sq_ft ?? $invoice->order?->property?->square_footage ?? 0);
+                    $optionDetailLabel = $isSqFtService ? 'Sq Ft' : 'Included Qty';
+                    if ($isSqFtService) {
+                        if ($propertySqFt > 0) {
+                            $optionDetailValue = number_format($propertySqFt) . ' sq ft';
+                        } elseif (!empty($optionSqFtRange) && strtolower(trim((string)$optionSqFtRange)) !== strtolower(trim((string)$optionTitle))) {
+                            $optionDetailValue = (string)$optionSqFtRange;
+                        } else {
+                            $optionDetailValue = '';
+                        }
+                    } else {
+                        $optionDetailValue = ($optionQty !== null && $optionQty !== '') ? (string)$optionQty : '';
+                    }
                     $qty = (float)($item->quantity ?? 1);
                     $rate = (float)($item->unit_price ?? $item->amount ?? 0);
                     $lineTotal = (float)($item->amount ?? ($qty * $rate));
@@ -642,6 +672,15 @@
                 <tr>
                     <td>
                         <div class="item-name">{{ $serviceTitle }}</div>
+                        @if(!empty($optionTitle))
+                            <div class="item-desc" style="margin-top: 2px; font-size: 10px; color: #6B7280;">
+                                <span style="font-weight: 600; color: #4B5563;">Option:</span> <span style="color: #1F2937;">{{ $optionTitle }}</span>
+                                @if($optionDetailValue !== '')
+                                    <span style="color: #D1D5DB; margin: 0 5px;">&bull;</span>
+                                    <span style="font-weight: 600; color: #4B5563;">{{ $optionDetailLabel }}:</span> <span style="color: #1F2937;">{{ $optionDetailValue }}</span>
+                                @endif
+                            </div>
+                        @endif
                         @if(!empty($item->description) && $item->description !== $serviceTitle)
                             <div class="item-desc">{{ $item->description }}</div>
                         @endif

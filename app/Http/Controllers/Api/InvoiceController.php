@@ -207,10 +207,11 @@ class InvoiceController extends Controller
 
             $query = Invoice::with([
                 'order:id,uuid,property_id,order_status,payment_status',
-                'order.property:id,address,city,province,postal_code',
+                'order.property:id,address,city,province,postal_code,square_footage',
                 'agent:id,uuid,first_name,last_name,email',
                 'items',
-                'items.orderService:id,uuid,service_id,amount,status',
+                'items.orderService:id,uuid,service_id,option_id,amount,status',
+                'items.orderService.option:id,uuid,title,quantity,sq_ft_range,sq_ft_rate',
                 'items.orderService.service:id,name,category_id',
                 'items.orderService.service.category:id,name',
                 'payments:id,uuid,invoice_id,amount,status,paid_at,stripe_receipt_url,payment_method',
@@ -304,10 +305,11 @@ class InvoiceController extends Controller
         try {
             $invoice = Invoice::with([
                 'order:id,uuid,property_id,order_status,payment_status,amount,created_at',
-                'order.property:id,address,suite,city,province,postal_code,country',
+                'order.property:id,address,suite,city,province,postal_code,country,square_footage',
                 'agent:id,uuid,first_name,last_name,email',
                 'items',
-                'items.orderService:id,uuid,service_id,amount,status',
+                'items.orderService:id,uuid,service_id,option_id,amount,status',
+                'items.orderService.option:id,uuid,title,quantity,sq_ft_range,sq_ft_rate',
                 'items.orderService.service:id,name,category_id',
                 'items.orderService.service.category:id,name',
                 'payments:id,uuid,invoice_id,amount,status,paid_at,stripe_receipt_url,payment_method',
