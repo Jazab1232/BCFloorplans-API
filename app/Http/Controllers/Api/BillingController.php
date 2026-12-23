@@ -137,16 +137,28 @@ class BillingController extends Controller
                 return empty($inv->notes) || stripos($inv->notes, 'late cancellation fee') === false;
             });
 
-            $lateFeeSubtotal = (float) $lateFeeInvoices->sum('subtotal');
-            $lateFeeTax = (float) $lateFeeInvoices->sum('tax_amount');
-            $lateFeeTotal = (float) $lateFeeInvoices->sum('total');
-
             // Find primary / consolidated invoice (never treat a Late Cancellation Fee invoice as primary)
             $primaryInvoice = $regularInvoices->first(function ($inv) {
                 return !empty($inv->notes) && (stripos($inv->notes, 'consolidated') !== false || stripos($inv->notes, 'add-on service invoice') !== false);
             }) ?? $regularInvoices->first(function ($inv) {
                 return $inv->agent_type === 'primary' && empty($inv->split_details) && (empty($inv->notes) || stripos($inv->notes, 'service invoice') === false);
             }) ?? $regularInvoices->first();
+
+            // Exclude late fee invoices that are already mirrored as a line item on the primary invoice to avoid double-counting
+            $mirroredFeeInvoiceIds = [];
+            if ($primaryInvoice && $primaryInvoice->relationLoaded('items')) {
+                $mirroredFeeInvoiceIds = $primaryInvoice->items
+                    ->filter(fn ($it) => is_array($it->meta) && !empty($it->meta['linked_fee_invoice_id']))
+                    ->map(fn ($it) => (int) $it->meta['linked_fee_invoice_id'])
+                    ->all();
+            }
+            $unmirroredLateFeeInvoices = $lateFeeInvoices->reject(
+                fn ($inv) => in_array((int) $inv->id, $mirroredFeeInvoiceIds, true)
+            );
+
+            $lateFeeSubtotal = (float) $unmirroredLateFeeInvoices->sum('subtotal');
+            $lateFeeTax = (float) $unmirroredLateFeeInvoices->sum('tax_amount');
+            $lateFeeTotal = (float) $unmirroredLateFeeInvoices->sum('total');
 
             $taxRate = $primaryInvoice && (float)$primaryInvoice->tax_rate > 0
                 ? (float)$primaryInvoice->tax_rate

@@ -1983,9 +1983,20 @@ class TourController extends Controller
                     'portal_settings.only_pay_travel_between_appointments' => 'nullable|boolean',
                     'portal_settings.cancellation_threshold_hours' => 'nullable|integer|min:0|max:720',
                     'portal_settings.cancellation_fee_percentage' => 'nullable|numeric|min:0|max:100',
+                    'portal_settings.cancellation_fee_type' => 'nullable|in:percentage,amount',
+                    'portal_settings.cancellation_fee_amount' => 'nullable|numeric|min:0',
                     'portal_settings.allow_cancel_after_threshold' => 'nullable|boolean',
+                    'portal_settings.allow_reschedule_after_threshold' => 'nullable|boolean',
+                    'portal_settings.reschedule_threshold_hours' => 'nullable|integer|min:0|max:720',
+                    'portal_settings.reschedule_fee_type' => 'nullable|in:percentage,amount',
+                    'portal_settings.reschedule_fee_percentage' => 'nullable|numeric|min:0|max:100',
+                    'portal_settings.reschedule_fee_amount' => 'nullable|numeric|min:0',
+                    'portal_settings.allow_vendors_edit_commute_settings' => 'nullable|boolean',
                     'portal_settings.default_commute_minutes' => 'nullable|integer|min:1',
                     'portal_settings.max_commute_minutes' => 'nullable|integer|min:1',
+                    'portal_settings.restrict_booking_commute' => 'nullable|boolean',
+                    'portal_settings.default_home_commute_minutes' => 'nullable|integer|min:1',
+                    'portal_settings.max_home_commute_minutes' => 'nullable|integer|min:1',
                     'portal_settings.restrict_home_commute' => 'nullable|boolean',
                 ]);
 
@@ -1994,9 +2005,21 @@ class TourController extends Controller
                 if ($defaultCommute !== null && $maxCommute !== null && (int) $defaultCommute > (int) $maxCommute) {
                     return response()->json([
                         'success' => false,
-                        'message' => 'Default commute time cannot exceed maximum commute time.',
+                        'message' => 'Default booking-to-booking commute time cannot exceed maximum booking-to-booking commute time.',
                         'errors' => [
-                            'portal_settings.default_commute_minutes' => ['Default commute time cannot exceed maximum commute time.'],
+                            'portal_settings.default_commute_minutes' => ['Default booking-to-booking commute time cannot exceed maximum booking-to-booking commute time.'],
+                        ],
+                    ], 422);
+                }
+
+                $defaultHomeCommute = $validated['portal_settings']['default_home_commute_minutes'] ?? null;
+                $maxHomeCommute = $validated['portal_settings']['max_home_commute_minutes'] ?? null;
+                if ($defaultHomeCommute !== null && $maxHomeCommute !== null && (int) $defaultHomeCommute > (int) $maxHomeCommute) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Default home commute time cannot exceed maximum home commute time.',
+                        'errors' => [
+                            'portal_settings.default_home_commute_minutes' => ['Default home commute time cannot exceed maximum home commute time.'],
                         ],
                     ], 422);
                 }

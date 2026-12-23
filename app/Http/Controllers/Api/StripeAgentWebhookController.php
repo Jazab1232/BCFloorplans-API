@@ -192,6 +192,10 @@ class StripeAgentWebhookController extends Controller
                         'status' => $isFullyPaid ? 'paid' : 'partially_paid',
                         'paid_at' => $isFullyPaid ? now() : $invoiceRecord->paid_at,
                     ]);
+
+                    if ($isFullyPaid) {
+                        \App\Models\Invoice::syncLinkedCancellationFeesOnPayment($invoiceRecord->fresh());
+                    }
                 }
 
                 // Dispatch QuickBooks Sync

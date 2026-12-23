@@ -979,12 +979,17 @@ class InvoiceController extends Controller
                               'other_areas_fixed',
                               'other_areas_allowance',
                               'manual_custom',
+                              'late_reschedule_fee',
+                              'late_cancellation_fee',
+                              'carried_cancellation_fee',
                           ]);
                     })
                     ->where('description', 'not like', 'Package Discount%')
                     ->where('description', 'not like', 'Agent Discount%')
                     ->where('description', 'not like', 'Coupon Discount%')
                     ->where('description', 'not like', 'Other Areas%')
+                    ->where('description', 'not like', 'Late Reschedule Fee%')
+                    ->where('description', 'not like', 'Late Cancellation Fee%')
                     ->delete();
 
                 // Insert new extra items

@@ -121,6 +121,70 @@ class AgentPaymentController extends Controller
             || $authenticatedUser instanceof \App\Models\SubAccount
             || $paymentMode === 'self';
 
+        // Enforce pending Late Cancellation Fee gate:
+        // Agents cannot pay other invoices until all unpaid Late Cancellation Fee invoices are paid
+        // (or unless paying a consolidated invoice that already contains those linked fee line items).
+        if ($isAgentPayer && $order->agent_id && (!isset($invoiceRecord) || !$invoiceRecord->isAppointmentFee())) {
+            $pendingFeeInvoices = \App\Models\Invoice::withoutGlobalScopes()
+                ->with(['items.orderService.service', 'order', 'agent'])
+                ->where('agent_id', $order->agent_id)
+                ->where('notes', 'like', 'Late Cancellation Fee%')
+                ->whereIn('status', ['issued', 'partially_paid'])
+                ->whereColumn('paid_amount', '<', 'total')
+                ->get();
+
+            if ($pendingFeeInvoices->isNotEmpty()) {
+                $coveredFeeIds = [];
+                if (isset($invoiceRecord) && $invoiceRecord) {
+                    $coveredFeeIds = $invoiceRecord->items
+                        ->filter(fn ($it) => is_array($it->meta) && !empty($it->meta['linked_fee_invoice_id']))
+                        ->map(fn ($it) => (int) $it->meta['linked_fee_invoice_id'])
+                        ->all();
+                }
+
+                $uncoveredFees = $pendingFeeInvoices->reject(
+                    fn ($feeInv) => in_array((int) $feeInv->id, $coveredFeeIds, true)
+                );
+
+                if ($uncoveredFees->isNotEmpty()) {
+                    return response()->json([
+                        'success' => false,
+                        'code' => 'PENDING_CANCELLATION_FEE',
+                        'message' => 'Please pay your pending cancellation fee before paying other invoices.',
+                        'pending_fee_invoices' => $uncoveredFees->map(function ($feeInv) {
+                            $firstItem = $feeInv->items->first();
+                            $serviceName = $firstItem?->orderService?->custom
+                                ?: $firstItem?->orderService?->service?->name
+                                ?: null;
+                            if (!$serviceName && !empty($firstItem?->description)) {
+                                if (preg_match('/Late Cancellation Fee\s*-\s*([^(]+)/i', $firstItem->description, $m)) {
+                                    $serviceName = trim($m[1]);
+                                }
+                            }
+                            $cancelledAt = $feeInv->order?->cancelled_at
+                                ?? $feeInv->issued_at
+                                ?? $feeInv->created_at;
+
+                            return [
+                                'uuid' => $feeInv->uuid,
+                                'invoice_number' => $feeInv->invoice_number,
+                                'order_id' => $feeInv->order_id,
+                                'order_uuid' => $feeInv->order?->uuid,
+                                'agent_uuid' => $feeInv->agent?->uuid,
+                                'service_name' => $serviceName,
+                                'description' => $firstItem?->description,
+                                'cancelled_at' => $cancelledAt?->toIso8601String(),
+                                'currency' => strtolower($feeInv->currency ?: 'cad'),
+                                'total' => (float) $feeInv->total,
+                                'paid_amount' => (float) $feeInv->paid_amount,
+                                'remaining' => round(max(0.0, (float) $feeInv->total - (float) $feeInv->paid_amount), 2),
+                            ];
+                        })->values()->all(),
+                    ], 422);
+                }
+            }
+        }
+
         if ($isAgentPayer && (!$invoiceUuid || !$invoiceRecord->isAppointmentFee())) {
             $tour = $order->tours()->first() ?? \App\Models\Tour::where('order_id', $order->id)->first();
             $invoiceOrderServiceIds = isset($invoiceRecord) && $invoiceRecord
