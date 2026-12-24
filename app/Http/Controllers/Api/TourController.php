@@ -903,6 +903,13 @@ class TourController extends Controller
             // Track newly approved files to notify the agent
             $newlyApprovedFilesByService = [];
             $newlyAgentApprovedPdfFiles = [];
+            $newlyAgentApprovedPaidPhotoIds = [];
+            $currentUserForFiles = auth()->user();
+            $isAgentUser = $currentUserForFiles instanceof \App\Models\Agent;
+            $orderForTour = !empty($tour->order_id)
+                ? Order::withoutGlobalScopes()->with(['services.service.category', 'services.option'])->find($tour->order_id)
+                : null;
+            $selectedCountByService = [];
 
             // Handle files
             if (isset($data['files'])) {
@@ -932,6 +939,48 @@ class TourController extends Controller
                         if ($file) {
                             $wasAdminApproved = (bool) $file->is_admin_approved;
                             $wasAgentApproved = (bool) $file->is_agent_approved;
+                            $requestedAgentApproved = (bool) $fileData['is_agent_approved'];
+
+                            // Restrict agents from unselecting media after payment
+                            if ($isAgentUser && $wasAgentApproved && !$requestedAgentApproved && $file->is_paid) {
+                                DB::rollBack();
+                                return response()->json([
+                                    'success' => false,
+                                    'data' => null,
+                                    'message' => 'Selected media cannot be unselected after payment.',
+                                ], 422);
+                            }
+
+                            // Enforce package quantity limit when an agent selects new media
+                            if ($isAgentUser && !$wasAgentApproved && $requestedAgentApproved && !$file->is_complimentary && $file->type === 'photo') {
+                                $targetServiceId = $file->service_id ?? ($fileData['service_id'] ?? null);
+                                if ($targetServiceId && $orderForTour) {
+                                    $orderService = $orderForTour->services->firstWhere('service_id', $targetServiceId);
+                                    $packageQty = (int) ($orderService?->option?->quantity ?? 0);
+                                    if ($packageQty > 0) {
+                                        $svcCacheKey = (string) $targetServiceId;
+                                        if (!isset($selectedCountByService[$svcCacheKey])) {
+                                            $selectedCountByService[$svcCacheKey] = $tour->files()
+                                                ->where('service_id', $targetServiceId)
+                                                ->where('type', 'photo')
+                                                ->where('is_hidden', false)
+                                                ->where('is_complimentary', false)
+                                                ->where('is_agent_approved', true)
+                                                ->count();
+                                        }
+                                        if ($selectedCountByService[$svcCacheKey] >= $packageQty) {
+                                            DB::rollBack();
+                                            return response()->json([
+                                                'success' => false,
+                                                'data' => null,
+                                                'message' => "You have already selected the maximum of {$packageQty} photos for this service.",
+                                            ], 422);
+                                        }
+                                        $selectedCountByService[$svcCacheKey]++;
+                                    }
+                                }
+                            }
+
                             if (isset($fileData['file'])) {
                                 // Store new file
                                 $filePath = $fileData['file']->store('tours/files', 'public');
@@ -939,6 +988,15 @@ class TourController extends Controller
                             }
 
                             $file->update($fileData);
+
+                            // If a photo transitions to agent-approved on a paid service (and order isn't released before payment),
+                            // queue watermark removal for it.
+                            if ($file->type === 'photo' && !$wasAgentApproved && $requestedAgentApproved && $file->is_paid) {
+                                $orderReleased = $orderForTour && (bool) $orderForTour->release_media_before_payment;
+                                if (!$orderReleased) {
+                                    $newlyAgentApprovedPaidPhotoIds[] = $file->id;
+                                }
+                            }
 
                             // Detect if a PDF file transitioned to agent approved (Design & Print flow)
                             if ($file->type === 'pdf' && !$wasAgentApproved && !empty($fileData['is_agent_approved'])) {
@@ -1092,6 +1150,22 @@ class TourController extends Controller
             }
 
             DB::commit();
+
+            // Reprocess newly agent-approved photos on paid services to remove watermarks
+            if (!empty($newlyAgentApprovedPaidPhotoIds) && $orderForTour) {
+                try {
+                    \App\Services\MediaProcessingService::dispatchOrderReprocessing(
+                        $orderForTour,
+                        true,
+                        array_values(array_unique($newlyAgentApprovedPaidPhotoIds))
+                    );
+                } catch (\Throwable $reprocEx) {
+                    Log::warning('Failed dispatching watermark removal for newly selected paid photos: ' . $reprocEx->getMessage(), [
+                        'tour_uuid' => $uuid,
+                        'order_id' => $orderForTour->id,
+                    ]);
+                }
+            }
 
             // Create/update PrintRequest when an agent approves a Design & Print PDF
             if (!empty($newlyAgentApprovedPdfFiles)) {
@@ -1809,14 +1883,10 @@ class TourController extends Controller
             $orderReleased = $order && (bool) $order->release_media_before_payment;
 
             $isPaidForAgent = (bool) $file->is_paid && ((bool) $file->is_agent_approved || (bool) $file->is_complimentary);
+            $isReleasedAndSelected = $orderReleased && ((bool) $file->is_agent_approved || (bool) $file->is_complimentary);
 
-            if (!$isAdmin && !$isPaidForAgent && !$orderReleased && !$file->is_complimentary) {
-                // If it's a PDF or video, block download entirely if not paid & selected
-                // Or if it's an image and they haven't requested a specific (watermarked) size
-                $requestedSize = $request->query('size');
-                if (in_array($file->type, ['pdf', 'video']) || !$requestedSize) {
-                    abort(403, 'Payment and media selection required to download original media.');
-                }
+            if (!$isAdmin && !$isPaidForAgent && !$isReleasedAndSelected && !$file->is_complimentary) {
+                abort(403, 'Payment and media selection required to download this media.');
             }
 
             // Get size parameter (optional)

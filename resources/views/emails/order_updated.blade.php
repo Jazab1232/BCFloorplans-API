@@ -13,7 +13,30 @@
         Please note that order #{{ $order->id }} has been updated.
     </p>
 
-    @if(!empty($changes))
+    @if(!empty($changesSections))
+    <div style="background-color: #FEF3C7; padding: 18px 20px; border-radius: 8px; border: 1px solid #FDE68A; margin-bottom: 20px; font-size: 14px;">
+        <strong style="color: #92400E; font-size: 15px; display: block; margin-bottom: 10px; border-bottom: 1px solid #FCD34D; padding-bottom: 6px;">Changes Summary</strong>
+        @foreach($changesSections as $section)
+            @if(!empty($section['items']))
+                <div style="margin-top: {{ $loop->first ? '0' : '12px' }};">
+                    <div style="font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.04em; color: #92400E; margin-bottom: 6px;">
+                        {{ $section['title'] ?? 'Updates' }}
+                    </div>
+                    <ul style="margin: 0; padding-left: 18px; color: #78350F; line-height: 1.6;">
+                        @foreach($section['items'] as $item)
+                            <li style="margin-bottom: 4px;">
+                                {{ $item['text'] ?? ($item['label'] ?? '') }}
+                                @if(!empty($item['tax_note']) && $recipientRole !== 'vendor')
+                                    <span style="font-size: 12px; color: #92400E;">({{ $item['tax_note'] }})</span>
+                                @endif
+                            </li>
+                        @endforeach
+                    </ul>
+                </div>
+            @endif
+        @endforeach
+    </div>
+    @elseif(!empty($changes))
     <div style="background-color: #FEF3C7; padding: 15px; border-radius: 8px; border: 1px solid #FDE68A; margin-bottom: 20px; font-size: 14px;">
         <strong style="color: #92400E;">Changes Summary:</strong>
         <ul style="margin: 8px 0 0 20px; padding: 0; color: #78350F;">
@@ -47,7 +70,16 @@
             </tr>
             <tr>
                 <td style="padding: 6px 0; color: #4B5563; font-weight: bold;">Total Amount:</td>
-                <td style="padding: 6px 0; color: #111827; font-weight: bold;">${{ number_format($order->amount, 2) }}</td>
+                <td style="padding: 6px 0; color: #111827; font-weight: bold;">
+                    @if(!empty($invoiceTotals['has_invoices']))
+                        ${{ number_format((float) $invoiceTotals['total'], 2) }} <span style="font-weight: normal; color: #6B7280; font-size: 12px;">(incl. tax)</span>
+                        @if(((float) ($invoiceTotals['tax_amount'] ?? 0)) > 0)
+                            <br><span style="font-weight: normal; color: #6B7280; font-size: 12px;">Subtotal: ${{ number_format((float) $invoiceTotals['subtotal'], 2) }} &middot; Tax: ${{ number_format((float) $invoiceTotals['tax_amount'], 2) }}</span>
+                        @endif
+                    @else
+                        ${{ number_format($order->amount, 2) }}
+                    @endif
+                </td>
             </tr>
             @endif
         </table>

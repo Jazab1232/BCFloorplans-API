@@ -9,7 +9,7 @@ return [
             'admin' => true,
             'agent' => true,
         ],
-        'variables' => ['order_id', 'property_address', 'property_location', 'agent_name', 'agent_email', 'agent_phone', 'amount', 'company_name', 'company_email', 'company_phone'],
+        'variables' => ['order_id', 'property_address', 'property_location', 'agent_name', 'agent_email', 'agent_phone', 'amount', 'scheduled_appointments', 'company_name', 'company_email', 'company_phone'],
         'mailable_class' => \App\Mail\OrderCreated::class,
     ],
     'order_updated' => [
@@ -21,7 +21,7 @@ return [
             'agent' => true,
             'vendor' => true,
         ],
-        'variables' => ['order_id', 'property_address', 'order_status', 'payment_status', 'amount', 'changes_summary', 'services_added', 'services_removed', 'slots_added', 'slots_modified', 'price_change', 'billing_url', 'company_name', 'company_email', 'company_phone'],
+        'variables' => ['order_id', 'property_address', 'order_status', 'payment_status', 'amount', 'changes_summary', 'services_added', 'services_removed', 'services_modified', 'slots_added', 'slots_modified', 'slots_removed', 'package_change', 'notes_updated', 'price_change', 'billing_url', 'company_name', 'company_email', 'company_phone'],
         'mailable_class' => \App\Mail\OrderUpdated::class,
     ],
     'order_cancelled' => [

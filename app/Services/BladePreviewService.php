@@ -230,8 +230,8 @@ class BladePreviewService
         $order->id = 1001;
         $order->property_address = '{{property_address}}';
         $order->property_location = '{{property_location}}';
-        $order->order_status = 'Confirmed';
-        $order->payment_status = 'PAID';
+        $order->order_status = '{{order_status}}';
+        $order->payment_status = '{{payment_status}}';
         $order->amount = 250.00;
         $order->notes = null;
 
@@ -516,6 +516,16 @@ class BladePreviewService
 
         // Normalize any double braces that might have occurred
         $cleaned = str_replace(['{{{{', '}}}}', '{{ {{', '}} }}'], ['{{', '}}', '{{', '}}'], $cleaned);
+
+        // For order_created, replace the single mocked appointment slot with {{scheduled_appointments}}
+        // so all services and schedules are rendered dynamically separated by a border.
+        if ($eventType === 'order_created') {
+            $cleaned = preg_replace(
+                '/(<h3[^>]*>\s*Scheduled Appointments\s*<\/h3>\s*)(?:<div\b[^>]*>.*?<\/div>\s*)+/si',
+                '$1' . '{{scheduled_appointments}}' . "\n",
+                $cleaned
+            ) ?? $cleaned;
+        }
 
         // Append the standard editable note and signature if not already present
         if (!str_contains($cleaned, '{{company_email}}') && !str_contains($cleaned, 'If you have any questions or need assistance')) {

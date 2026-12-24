@@ -476,9 +476,23 @@ class EmailTemplateController extends Controller
         }
 
         $orderService = null;
+        $resolvedService = null;
         if (!empty($serviceUuid)) {
             $orderService = OrderService::withoutGlobalScopes()->where('uuid', $serviceUuid)->first()
                 ?: (is_numeric($serviceUuid) ? OrderService::withoutGlobalScopes()->find((int)$serviceUuid) : null);
+
+            // Frontend often passes the catalog Service UUID/ID (service_uuid) instead of OrderService UUID
+            if (!$orderService) {
+                $resolvedService = \App\Models\Service::withoutGlobalScopes()->where('uuid', $serviceUuid)->first()
+                    ?: (is_numeric($serviceUuid) ? \App\Models\Service::withoutGlobalScopes()->find((int)$serviceUuid) : null);
+                if ($resolvedService && $order) {
+                    $orderService = OrderService::withoutGlobalScopes()
+                        ->where('order_id', $order->id)
+                        ->where('service_id', $resolvedService->id)
+                        ->first();
+                }
+            }
+
             if ($orderService && !$order && $orderService->order) {
                 $order = $orderService->order;
             }
@@ -504,9 +518,14 @@ class EmailTemplateController extends Controller
                 'invoices',
                 'tours.links',
             ]);
+            if (!$orderService && $resolvedService && $order->services && $order->services->isNotEmpty()) {
+                $orderService = $order->services->first(fn($os) => $os->service_id == $resolvedService->id);
+            }
             if (!$slot && $order->slots && $order->slots->isNotEmpty()) {
                 if ($orderService) {
                     $slot = $order->slots->first(fn($s) => $s->service_id == $orderService->service_id);
+                } elseif ($resolvedService) {
+                    $slot = $order->slots->first(fn($s) => $s->service_id == $resolvedService->id);
                 }
                 if (!$slot) {
                     $slot = $order->slots->first();
@@ -595,7 +614,7 @@ class EmailTemplateController extends Controller
             $renewalUrl = $agentDomain . '/dashboard/matterport?tour=' . ($tour->uuid ?? '');
         }
 
-        $serviceName = $orderService?->service?->name ?? $slot?->service?->name ?? ($request->query('service_name') ?? 'Service');
+        $serviceName = $orderService?->service?->name ?? $resolvedService?->name ?? $slot?->service?->name ?? ($request->query('service_name') ?? 'Service');
         $orderId = $order?->id ? (string)$order->id : ($request->query('order_id') ?? '1001');
         $propAddr = $order ? ($order->property_address ?? ($order->property ? $order->property->address : 'Property Address')) : '123 Main Street, Vancouver, BC';
         $cancellationReason = $order?->cancellation_reason ?? ($request->query('cancellation_reason') ?? ($request->query('reason') ?? ''));

@@ -71,6 +71,33 @@ class EmailDispatchService
             // so vendors can NEVER receive pricing, payment status, or invoice fields.
             $data = $this->applyRolePrivacyFilters($recipient['role'] ?? 'agent', $data);
 
+            // For order_updated emails sent to vendors, filter sections to only changes relevant
+            // to that specific vendor (their own services/slots, notes, or package changes).
+            // Skip sending completely if nothing in the update affects this vendor.
+            if ($eventType === 'order_updated' && ($recipient['role'] ?? '') === 'vendor' && !empty($data['changes_sections'])) {
+                $filteredSections = $this->filterChangesSectionsForVendor(
+                    $data['changes_sections'],
+                    $data['order'] ?? $model,
+                    $recipient['model'] ?? null
+                );
+
+                if (empty($filteredSections)) {
+                    Log::info("EmailDispatchService: Skipping order_updated email to vendor {$recipient['email']} - no changes relevant to this vendor");
+                    continue;
+                }
+
+                $data['changes_sections'] = $filteredSections;
+                $filteredFlat = [];
+                foreach ($filteredSections as $sec) {
+                    foreach ($sec['items'] ?? [] as $it) {
+                        if (!empty($it['text'])) {
+                            $filteredFlat[] = $it['text'];
+                        }
+                    }
+                }
+                $data['changes_summary'] = $filteredFlat;
+            }
+
 
             try {
                 // Resolve template: org DB override → default Blade
@@ -796,13 +823,17 @@ class EmailDispatchService
 
             $appointmentsHtml = '';
             if ($order->slots && $order->slots->isNotEmpty()) {
-                foreach ($order->slots as $s) {
+                $slotList = $order->slots->values();
+                $slotCount = $slotList->count();
+                foreach ($slotList as $idx => $s) {
                     $sService = $s->service ? htmlspecialchars($s->service->name) : 'Service';
                     $sDate = $s->date ? \Carbon\Carbon::parse($s->date)->format('F j, Y') : 'TBD';
                     $sTime = htmlspecialchars(($s->start_time ?? '') . ($s->end_time ? ' - ' . $s->end_time : ''));
                     $sVendor = $s->vendor ? htmlspecialchars(trim(($s->vendor->first_name ?? '') . ' ' . ($s->vendor->last_name ?? ''))) : 'Unassigned';
+                    $isLast = ($idx === $slotCount - 1);
+                    $borderStyle = $isLast ? '' : ' border-bottom: 1px solid #E5E7EB;';
 
-                    $appointmentsHtml .= '<div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB; font-size: 14px;">';
+                    $appointmentsHtml .= '<div style="padding: 10px 0;' . $borderStyle . ' font-size: 14px;">';
                     $appointmentsHtml .= '<p style="margin: 0 0 4px; font-weight: bold; color: #111827;">' . $sService . '</p>';
                     $appointmentsHtml .= '<p style="margin: 0 0 2px; color: #4B5563;">Date: ' . $sDate . '</p>';
                     $appointmentsHtml .= '<p style="margin: 0 0 2px; color: #4B5563;">Time: ' . $sTime . '</p>';
@@ -1116,7 +1147,27 @@ class EmailDispatchService
 
         if ($template) {
             $placeholders = $this->buildPlaceholders($eventType, $org, $recipient, $data);
-            $parsedContent = $template->parseContent($placeholders);
+            $rawContent = (string) $template->content;
+
+            // Legacy order_created DB templates often contain the single-slot placeholders
+            // ({{service_name}}, {{schedule_date}}, {{schedule_time}}, {{vendor_name}}) under
+            // "Scheduled Appointments" instead of {{scheduled_appointments}}, which only shows
+            // the first service. Auto-upgrade that block at send time when multiple slots exist.
+            if (
+                $eventType === 'order_created'
+                && !empty($placeholders['scheduled_appointments'])
+                && !str_contains($rawContent, 'scheduled_appointments')
+                && str_contains($rawContent, 'service_name')
+            ) {
+                $rawContent = preg_replace(
+                    '/(<h[1-6][^>]*>\s*(?:<[^>]+>\s*)*Scheduled Appointments(?:\s*<\/[^>]+>)*\s*<\/h[1-6]>\s*)(?:<div\b[^>]*>.*?\{\{\s*service_name\s*\}\}.*?<\/div>|(?:<p\b[^>]*>.*?<\/p>\s*){1,5})/si',
+                    '$1{{scheduled_appointments}}' . "\n",
+                    $rawContent,
+                    1
+                ) ?? $rawContent;
+            }
+
+            $parsedContent = EmailTemplate::replacePlaceholders($rawContent, $placeholders);
 
             // Also parse placeholders inside the template title (subject line)
             $subject = EmailTemplate::replacePlaceholders((string) $template->title, $placeholders);
@@ -1140,12 +1191,16 @@ class EmailDispatchService
 
             case \App\Mail\OrderUpdated::class:
                 $changes = $data['changes_summary'] ?? [];
+                $sections = $data['changes_sections'] ?? [];
+                $invoiceTotals = $data['invoice_totals'] ?? [];
                 $mailable = new $mailableClass(
                     $data['order'],
                     $data['recipient_name'],
                     $recipient['role'],
                     $changes,
-                    $data['show_internal_notes'] ?? false
+                    $data['show_internal_notes'] ?? false,
+                    is_array($sections) ? $sections : [],
+                    is_array($invoiceTotals) ? $invoiceTotals : []
                 );
                 break;
 
@@ -1601,12 +1656,59 @@ class EmailDispatchService
         $data['invoice_paid_amount'] = null;
         $data['invoice_remaining_balance'] = null;
         $data['billing_url'] = null;
+        $data['invoice_totals'] = null;
+
+        if (!empty($data['changes_sections']) && is_array($data['changes_sections'])) {
+            $filteredSections = [];
+            foreach ($data['changes_sections'] as $section) {
+                $key = $section['key'] ?? '';
+                if ($key === 'pricing' || $key === 'fees') {
+                    continue;
+                }
+                if ($key === 'services' && !empty($section['items']) && is_array($section['items'])) {
+                    $section['items'] = array_map(function ($item) {
+                        $label = $item['label'] ?? 'Service';
+                        $badge = $item['badge'] ?? 'Updated';
+                        $rawText = (string) ($item['text'] ?? '');
+                        $cleanText = preg_replace('/\s+from\s+\$[0-9,.]+\s+to\s+\$[0-9,.]+(?:\s+after\s+discount)?/i', '', $rawText);
+                        $cleanText = preg_replace('/\s*\(\$[0-9,.]+(?:\s*(?:→|to)\s*\$[0-9,.]+)?(?:\s+after\s+discount)?\)/i', '', (string) $cleanText);
+                        $cleanText = trim((string) $cleanText);
+                        return [
+                            'badge' => $badge,
+                            'label' => $label,
+                            'text' => $cleanText !== '' ? $cleanText : "{$badge}: {$label}",
+                        ];
+                    }, $section['items']);
+                }
+                $filteredSections[] = $section;
+            }
+            $data['changes_sections'] = $filteredSections;
+        }
+
+        if (!empty($data['email_changes']) && is_array($data['email_changes'])) {
+            $data['email_changes']['price_changed'] = false;
+            $data['email_changes']['old_amount'] = null;
+            $data['email_changes']['new_amount'] = null;
+            $data['email_changes']['old_subtotal'] = null;
+            $data['email_changes']['new_subtotal'] = null;
+            $data['email_changes']['old_tax_amount'] = null;
+            $data['email_changes']['new_tax_amount'] = null;
+            if (!empty($data['email_changes']['services_modified']) && is_array($data['email_changes']['services_modified'])) {
+                $data['email_changes']['services_modified'] = array_map(
+                    fn ($s) => trim(preg_replace('/\s*\([^)]*\$[^)]*\)/', '', (string) $s)),
+                    $data['email_changes']['services_modified']
+                );
+            }
+        }
 
         if (!empty($data['changes_summary'])) {
             if (is_array($data['changes_summary'])) {
-                $filtered = array_values(array_filter(
-                    $data['changes_summary'],
-                    fn ($item) => !$this->isPriceChangeLine((string) $item)
+                $filtered = array_values(array_map(
+                    fn ($item) => trim(preg_replace('/\s*\(\$[0-9,.]+(?:\s*→\s*\$[0-9,.]+)?\)/', '', (string) $item)),
+                    array_filter(
+                        $data['changes_summary'],
+                        fn ($item) => !$this->isPriceChangeLine((string) $item)
+                    )
                 ));
                 $data['changes_summary'] = $filtered;
             } elseif (is_string($data['changes_summary'])) {
@@ -1623,12 +1725,94 @@ class EmailDispatchService
     }
 
     /**
+     * Filter order_updated change sections so a vendor only sees updates relevant to them
+     * (their own assigned services/slots, order notes, or package changes).
+     * Excludes admin-only services (like Tabloid Sheet / Print) and other vendors' services/slots.
+     */
+    protected function filterChangesSectionsForVendor(array $sections, $order, $vendor): array
+    {
+        if (!$vendor || !($vendor instanceof \App\Models\Vendor)) {
+            return $sections;
+        }
+
+        $vendorId = (string) $vendor->id;
+        $vendorUuid = (string) ($vendor->uuid ?? '');
+
+        $vendorServiceIds = [];
+        if ($order instanceof \App\Models\Order) {
+            if ($order->relationLoaded('slots') || $order->slots) {
+                foreach ($order->slots as $s) {
+                    if ((string) $s->vendor_id === $vendorId && $s->service_id) {
+                        $vendorServiceIds[(string) $s->service_id] = true;
+                    }
+                }
+            }
+            if ($order->relationLoaded('services') || $order->services) {
+                foreach ($order->services as $os) {
+                    $osVendor = (string) ($os->vendor_id ?? '');
+                    if ($osVendor !== '' && ($osVendor === $vendorId || ($vendorUuid !== '' && $osVendor === $vendorUuid))) {
+                        $vendorServiceIds[(string) $os->service_id] = true;
+                    }
+                }
+            }
+        }
+
+        $result = [];
+        foreach ($sections as $section) {
+            $key = $section['key'] ?? '';
+
+            // Always keep notes and package changes for vendors assigned to the order
+            if (in_array($key, ['notes', 'package'], true)) {
+                $result[] = $section;
+                continue;
+            }
+
+            // Pricing and fees are never shown to vendors
+            if (in_array($key, ['pricing', 'fees'], true)) {
+                continue;
+            }
+
+            // For services and schedule, keep only items tied to this vendor
+            if (in_array($key, ['services', 'schedule'], true)) {
+                $keptItems = [];
+                foreach ($section['items'] ?? [] as $item) {
+                    $itemVendorIds = array_map('strval', array_filter($item['vendor_ids'] ?? []));
+                    $itemServiceId = isset($item['service_id']) ? (string) $item['service_id'] : '';
+
+                    $matchesVendor = !empty($itemVendorIds) && (
+                        in_array($vendorId, $itemVendorIds, true) ||
+                        ($vendorUuid !== '' && in_array($vendorUuid, $itemVendorIds, true))
+                    );
+
+                    // If item explicitly has NO vendor assigned (e.g. admin-only Tabloid Sheet / Print service),
+                    // only include it if this vendor is assigned to that same service_id on the order.
+                    $matchesService = empty($itemVendorIds) && $itemServiceId !== '' && isset($vendorServiceIds[$itemServiceId]);
+
+                    if ($matchesVendor || $matchesService) {
+                        $keptItems[] = $item;
+                    }
+                }
+
+                if (!empty($keptItems)) {
+                    $section['items'] = $keptItems;
+                    $result[] = $section;
+                }
+                continue;
+            }
+
+            $result[] = $section;
+        }
+
+        return $result;
+    }
+
+    /**
      * Detect price/payment summary lines that must not be shown to vendors.
      */
     protected function isPriceChangeLine(string $line): bool
     {
         return (bool) preg_match(
-            '/\b(price changed|order total|total changed|total \$|payment status|amount changed|refund|invoice)\b/i',
+            '/\b(price changed|order total|total \(incl\. tax\)|total changed|total \$|subtotal|tax \(gst\/pst\)|late reschedule fee|late cancellation fee|payment status|amount changed|refund|invoice)\b/i',
             $line
         );
     }
@@ -1645,11 +1829,38 @@ class EmailDispatchService
         $data = $this->applyRolePrivacyFilters($role, $data);
 
         $changesSummary = '';
-        if (!empty($data['changes_summary'])) {
+        if (!empty($data['changes_sections']) && is_array($data['changes_sections'])) {
+            $sectionBlocks = [];
+            foreach ($data['changes_sections'] as $sectionIndex => $section) {
+                $title = htmlspecialchars((string) ($section['title'] ?? ''), ENT_QUOTES, 'UTF-8');
+                $items = array_filter($section['items'] ?? [], fn ($i) => !empty($i['text']));
+                if (empty($items)) {
+                    continue;
+                }
+                $topMargin = $sectionIndex === 0 ? '0' : '10px';
+                $block = '<div style="margin-top: ' . $topMargin . ';">';
+                if ($title !== '') {
+                    $block .= '<div style="font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.04em; color: #92400E; margin-bottom: 4px;">' . $title . '</div>';
+                }
+                $block .= '<ul style="margin: 0; padding-left: 18px; color: #78350F; line-height: 1.55;">';
+                foreach ($items as $item) {
+                    $text = htmlspecialchars((string) ($item['text'] ?? ''), ENT_QUOTES, 'UTF-8');
+                    $taxNote = !empty($item['tax_note']) && !$isVendor
+                        ? ' <span style="font-size: 12px; color: #92400E;">(' . htmlspecialchars((string) $item['tax_note'], ENT_QUOTES, 'UTF-8') . ')</span>'
+                        : '';
+                    $block .= '<li style="margin-bottom: 4px;">' . $text . $taxNote . '</li>';
+                }
+                $block .= '</ul></div>';
+                $sectionBlocks[] = $block;
+            }
+            $changesSummary = implode('', $sectionBlocks);
+        } elseif (!empty($data['changes_summary'])) {
             if (is_array($data['changes_summary'])) {
-                $changesSummary = implode(', ', array_map(function ($k, $v) {
-                    return is_numeric($k) ? (string) $v : "{$k}: {$v}";
-                }, array_keys($data['changes_summary']), $data['changes_summary']));
+                $lis = array_map(
+                    fn ($v) => '<li style="margin-bottom: 4px;">' . htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8') . '</li>',
+                    array_values($data['changes_summary'])
+                );
+                $changesSummary = '<ul style="margin: 0; padding-left: 18px; color: #78350F; line-height: 1.55;">' . implode('', $lis) . '</ul>';
             } else {
                 $changesSummary = (string) $data['changes_summary'];
             }
@@ -1659,12 +1870,17 @@ class EmailDispatchService
         $emailChanges = is_array($data['email_changes'] ?? null) ? $data['email_changes'] : [];
         $servicesAdded = !empty($emailChanges['services_added']) ? implode(', ', (array) $emailChanges['services_added']) : ($data['services_added'] ?? '');
         $servicesRemoved = !empty($emailChanges['services_removed']) ? implode(', ', (array) $emailChanges['services_removed']) : ($data['services_removed'] ?? '');
+        $servicesModified = !empty($emailChanges['services_modified']) ? implode(', ', (array) $emailChanges['services_modified']) : ($data['services_modified'] ?? '');
         $slotsAdded = !empty($emailChanges['slots_added']) ? implode(', ', (array) $emailChanges['slots_added']) : ($data['slots_added'] ?? '');
         $slotsModified = !empty($emailChanges['slots_modified']) ? implode(', ', (array) $emailChanges['slots_modified']) : ($data['slots_modified'] ?? '');
+        $slotsRemoved = !empty($emailChanges['slots_removed']) ? implode(', ', (array) $emailChanges['slots_removed']) : ($data['slots_removed'] ?? '');
+        $packageChange = !empty($emailChanges['package_change']) ? (string) $emailChanges['package_change'] : ($data['package_change'] ?? '');
+        $notesUpdated = !empty($emailChanges['notes_updated']) ? (string) $emailChanges['notes_updated'] : ($data['notes_updated'] ?? '');
         $priceChange = '';
         if (!$isVendor) {
             if (!empty($emailChanges['price_changed'])) {
-                $priceChange = 'Price changed from $'
+                $label = !empty($emailChanges['uses_invoice_totals']) ? 'Order total (incl. tax)' : 'Price';
+                $priceChange = $label . ' changed from $'
                     . number_format((float) ($emailChanges['old_amount'] ?? 0), 2)
                     . ' to $'
                     . number_format((float) ($emailChanges['new_amount'] ?? 0), 2);
@@ -1718,7 +1934,11 @@ class EmailDispatchService
             'agent_name'        => $data['agent_name'] ?? $data['agentName'] ?? '',
             'agent_email'       => $data['agent_email'] ?? '',
             'agent_phone'       => $data['agent_phone'] ?? '',
-            'amount'            => $isVendor ? '' : ($data['amount'] ?? ''),
+            'amount'            => $isVendor ? '' : (
+                !empty($data['invoice_totals']['has_invoices'])
+                    ? '$' . number_format((float) $data['invoice_totals']['total'], 2)
+                    : ($data['amount'] ?? '')
+            ),
             'service_name'      => $data['service_name'] ?? '',
             'service_url'       => $data['service_url'] ?? '',
             'action_url'        => $actionUrl,
@@ -1728,8 +1948,12 @@ class EmailDispatchService
             'changes_summary'   => $changesSummary,
             'services_added'    => $servicesAdded,
             'services_removed'  => $servicesRemoved,
+            'services_modified' => $servicesModified,
             'slots_added'       => $slotsAdded,
             'slots_modified'    => $slotsModified,
+            'slots_removed'     => $slotsRemoved,
+            'package_change'    => $packageChange,
+            'notes_updated'     => $notesUpdated,
             'price_change'      => $priceChange,
             // Password reset
             'name'              => $data['recipient_name'] ?? '',

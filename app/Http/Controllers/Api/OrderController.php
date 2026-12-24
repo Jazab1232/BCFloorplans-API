@@ -1211,6 +1211,12 @@ class OrderController extends Controller
             }
         }
 
+        // Snapshot active invoice totals & per-service discounts BEFORE mutating order/services/discounts/areas/slots
+        $oldInvoiceTotals = $this->getActiveInvoiceTotalsSnapshot($order);
+        $oldNotesCount = $this->countNonInternalNotes($order->notes);
+        $oldMeta = is_string($order->meta) ? (json_decode($order->meta, true) ?? []) : ($order->meta ?? []);
+        $oldLineItemDiscounts = is_array($oldMeta['line_item_discounts'] ?? null) ? $oldMeta['line_item_discounts'] : [];
+
         // Track all changes for notifications
         $changes = [
             'services_added' => [],
@@ -1220,12 +1226,18 @@ class OrderController extends Controller
             'slots_removed' => [],
             'slots_modified' => [],
             'price_changed' => false,
-            'old_amount' => $order->amount,
+            'old_amount' => $oldInvoiceTotals['total'],
             'new_amount' => null,
+            'old_subtotal' => $oldInvoiceTotals['subtotal'],
+            'new_subtotal' => null,
+            'old_tax_amount' => $oldInvoiceTotals['tax_amount'],
+            'new_tax_amount' => null,
+            'uses_invoice_totals' => $oldInvoiceTotals['has_invoices'],
             'vendor_uuids' => [],
             'package_changed' => false,
             'old_package' => null,
             'new_package' => null,
+            'notes_added_count' => 0,
         ];
 
         
@@ -1571,6 +1583,7 @@ class OrderController extends Controller
         }
 
         if ($rescheduleFee > 0) {
+            $changes['reschedule_fee'] = round((float) $rescheduleFee, 2);
             if (!empty($rescheduledServices)) {
                 $this->applyRescheduleFeeToServiceInvoices(
                     $order,
@@ -1588,6 +1601,33 @@ class OrderController extends Controller
                     $rescheduleFeeType
                 );
             }
+        }
+
+        // Track non-internal notes additions (never expose internal notes to agents/vendors)
+        $newNotesCount = $this->countNonInternalNotes($order->fresh()->notes);
+        if ($newNotesCount > $oldNotesCount) {
+            $changes['notes_added_count'] = $newNotesCount - $oldNotesCount;
+        }
+
+        // Re-snapshot invoice totals AFTER Invoice::syncOrderInvoices() and any late reschedule fees
+        $newInvoiceTotals = $this->getActiveInvoiceTotalsSnapshot($order->fresh());
+        if ($oldInvoiceTotals['has_invoices'] || $newInvoiceTotals['has_invoices']) {
+            $changes['uses_invoice_totals'] = true;
+            $changes['old_subtotal'] = round((float) $oldInvoiceTotals['subtotal'], 2);
+            $changes['new_subtotal'] = round((float) $newInvoiceTotals['subtotal'], 2);
+            $changes['old_tax_amount'] = round((float) $oldInvoiceTotals['tax_amount'], 2);
+            $changes['new_tax_amount'] = round((float) $newInvoiceTotals['tax_amount'], 2);
+            $changes['old_amount'] = round((float) $oldInvoiceTotals['total'], 2);
+            $changes['new_amount'] = round((float) $newInvoiceTotals['total'], 2);
+            $changes['price_changed'] = (
+                abs($changes['old_amount'] - $changes['new_amount']) >= 0.01 ||
+                abs($changes['old_subtotal'] - $changes['new_subtotal']) >= 0.01 ||
+                abs($changes['old_tax_amount'] - $changes['new_tax_amount']) >= 0.01
+            );
+        } elseif ($changes['new_amount'] !== null) {
+            $changes['old_amount'] = round((float) $changes['old_amount'], 2);
+            $changes['new_amount'] = round((float) $changes['new_amount'], 2);
+            $changes['price_changed'] = abs($changes['old_amount'] - $changes['new_amount']) >= 0.01;
         }
 
         // Create notification only if there are meaningful changes
@@ -1661,49 +1701,16 @@ class OrderController extends Controller
         if ($shouldSendEmails && !empty($allowedRoles) && !$request->boolean('suppress_email') && !$request->boolean('skip_email')) {
             try {
                 $order->load(['agent', 'services.service', 'services.option', 'slots.service', 'slots.vendor']);
-                
-                // Prepare readable changes for email
-                $emailChanges = [
-                    'services_added' => array_column($changes['services_added'] ?? [], 'service_name'),
-                    'services_removed' => array_column($changes['services_removed'] ?? [], 'service_name'),
-                    'slots_added' => array_map(function($slot) {
-                        return ($slot['service_name'] ?? 'Service') . ' - ' . ($slot['date'] ?? '') . ' ' . ($slot['time'] ?? '');
-                    }, $changes['slots_added'] ?? []),
-                    'slots_modified' => array_map(function($slot) {
-                        return ($slot['service_name'] ?? 'Service') . ' - ' . ($slot['date'] ?? '') . ' ' . ($slot['time'] ?? '');
-                    }, $changes['slots_modified'] ?? []),
-                    'price_changed' => $changes['price_changed'] ?? false,
-                    'old_amount' => $changes['old_amount'] ?? 0,
-                    'new_amount' => $changes['new_amount'] ?? $order->amount,
-                ];
 
-                // Build a textual changes summary array
-                $changesSummary = [];
-                if (!empty($emailChanges['services_added'])) {
-                    $changesSummary[] = "Added services: " . implode(', ', $emailChanges['services_added']);
-                }
-                if (!empty($emailChanges['services_removed'])) {
-                    $changesSummary[] = "Removed services: " . implode(', ', $emailChanges['services_removed']);
-                }
-                if (!empty($emailChanges['slots_added'])) {
-                    $changesSummary[] = "Added slots: " . implode(', ', $emailChanges['slots_added']);
-                }
-                if (!empty($emailChanges['slots_modified'])) {
-                    $changesSummary[] = "Modified slots: " . implode(', ', $emailChanges['slots_modified']);
-                }
-                if ($emailChanges['price_changed']) {
-                    $changesSummary[] = "Price changed from $" . number_format($emailChanges['old_amount'], 2) . " to $" . number_format($emailChanges['new_amount'], 2);
-                }
-
-                if (empty($changesSummary)) {
-                    $changesSummary[] = "Order details updated";
-                }
+                $emailPayload = $this->buildOrderUpdateEmailPayload($changes, $order, $oldLineItemDiscounts);
 
                 app(\App\Services\EmailDispatchService::class)->dispatch('order_updated', $order, [
                     'allowed_roles' => $allowedRoles,
                     'data' => [
-                        'changes_summary' => $changesSummary,
-                        'email_changes' => $emailChanges,
+                        'changes_summary' => $emailPayload['changes_summary'],
+                        'changes_sections' => $emailPayload['changes_sections'],
+                        'email_changes' => $emailPayload['email_changes'],
+                        'invoice_totals' => $newInvoiceTotals,
                     ]
                 ]);
             } catch (\Exception $e) {
@@ -1971,9 +1978,28 @@ private function processServices($order, array $incomingServices): array
                 $newServiceVendorUuid = $payload['vendor_id'] ?? null;
                 $vendorHasChanged = array_key_exists('vendor_id', $payload) && ($oldServiceVendorUuid != $newServiceVendorUuid);
 
+                $oldOptionTitle = null;
+                if ($existing->option_id) {
+                    $oldOptionModel = $existing->relationLoaded('option') && $existing->option
+                        ? $existing->option
+                        : ProductOption::find($existing->option_id);
+                    $oldOptionTitle = $oldOptionModel?->title ?? null;
+                }
+                $newOptionTitle = null;
+                if (!empty($payload['option_id'])) {
+                    $newOptionModel = $optionModels->get($incoming['option_id'] ?? '') ?? ProductOption::find($payload['option_id']);
+                    $newOptionTitle = $newOptionModel?->title ?? null;
+                }
+
                 $changes['services_modified'][] = [
                     'order_service' => $existing,
+                    'order_service_id' => $existing->id,
+                    'service_id' => $serviceModel->id,
+                    'vendor_id' => array_key_exists('vendor_id', $payload) ? $payload['vendor_id'] : $existing->vendor_id,
+                    'old_vendor_id' => $oldServiceVendorUuid,
                     'service_name' => $serviceModel->name,
+                    'old_option_title' => $oldOptionTitle,
+                    'new_option_title' => $newOptionTitle,
                     'old_amount' => $existing->amount,
                     'new_amount' => $payload['amount'],
                 ];
@@ -2058,6 +2084,8 @@ private function processServices($order, array $incomingServices): array
             $orderServices[$serviceModel->id] = $created;
             $changes['services_added'][] = [
                 'uuid' => $created->uuid,
+                'service_id' => $serviceModel->id,
+                'vendor_id' => $payload['vendor_id'] ?? null,
                 'service_name' => $serviceModel->name,
                 'amount' => $payload['amount'],
             ];
@@ -2072,6 +2100,8 @@ private function processServices($order, array $incomingServices): array
         if ($existing->status !== 'cancelled' && !in_array($existing->uuid, $processedUuids)) {
             $serviceName = Service::find($existing->service_id)->name ?? 'Unknown Service';
             $changes['services_removed'][] = [
+                'service_id' => $existing->service_id,
+                'vendor_id' => $existing->vendor_id,
                 'service_name' => $serviceName,
                 'amount' => $existing->amount,
             ];
@@ -2592,15 +2622,27 @@ private function processSlots($order, array $incomingSlots): array
                 $oldEndTime = $existing->end_time;
                 $oldVendorId = $existing->vendor_id;
 
+                $oldVendorName = null;
+                if ($oldVendorId) {
+                    $oldVendorModel = Vendor::withoutGlobalScopes()->find($oldVendorId);
+                    $oldVendorName = $oldVendorModel ? trim($oldVendorModel->first_name . ' ' . $oldVendorModel->last_name) : null;
+                }
+
                 $existing->update($payload);
                 $serviceName = $slotService?->name ?? (Service::find($serviceId)->name ?? 'Unknown');
                 $vendorName = $slotVendor ? trim($slotVendor->first_name . ' ' . $slotVendor->last_name) : (Vendor::find($vendorId)->name ?? 'Unknown');
                 
                 $changes['slots_modified'][] = [
+                    'service_id' => $serviceId,
+                    'vendor_id' => $vendorId,
+                    'old_vendor_id' => $oldVendorId,
                     'service_name' => $serviceName,
                     'vendor_name' => $vendorName,
+                    'old_vendor_name' => $oldVendorName,
                     'date' => $payload['date'],
                     'time' => $payload['start_time'] . ' - ' . $payload['end_time'],
+                    'old_date' => $oldDate,
+                    'old_time' => $oldStartTime . ($oldEndTime ? ' - ' . $oldEndTime : ''),
                 ];
 
                 // Notify vendors on slot change (skip if email dispatch is suppressed)
@@ -2663,6 +2705,8 @@ private function processSlots($order, array $incomingSlots): array
             $vendorName = $slotVendor ? trim($slotVendor->first_name . ' ' . $slotVendor->last_name) : (Vendor::find($vendorId)->name ?? 'Unknown');
             
             $changes['slots_added'][] = [
+                'service_id' => $serviceId,
+                'vendor_id' => $vendorId,
                 'service_name' => $serviceName,
                 'vendor_name' => $vendorName,
                 'date' => $payload['date'],
@@ -2690,6 +2734,8 @@ private function processSlots($order, array $incomingSlots): array
             $vendorName = $existing->vendor ? trim($existing->vendor->first_name . ' ' . $existing->vendor->last_name) : (Vendor::find($existing->vendor_id)->name ?? 'Unknown');
             
             $changes['slots_removed'][] = [
+                'service_id' => $existing->service_id,
+                'vendor_id' => $existing->vendor_id,
                 'service_name' => $serviceName,
                 'vendor_name' => $vendorName,
                 'date' => $existing->date,
@@ -3017,7 +3063,488 @@ private function hasSignificantChanges(array $changes): bool
            !empty($changes['slots_removed']) ||
            !empty($changes['slots_modified']) ||
            $changes['price_changed'] ||
-           !empty($changes['package_changed']);
+           !empty($changes['package_changed']) ||
+           !empty($changes['notes_added_count']) ||
+           !empty($changes['reschedule_fee']) ||
+           !empty($changes['cancellation_fee']);
+}
+
+/**
+ * Snapshot active billable invoice totals (subtotal, tax_amount, total) without
+ * double-counting consolidated invoices alongside child service invoices.
+ */
+private function getActiveInvoiceTotalsSnapshot(Order $order): array
+{
+    $invoices = Invoice::where('order_id', $order->id)
+        ->whereNotIn('status', ['void', 'refunded'])
+        ->where(function ($q) {
+            $q->whereNull('refunded_amount')->orWhere('refunded_amount', '=', 0);
+        })
+        ->with('items')
+        ->get();
+
+    if ($invoices->isEmpty()) {
+        $fallback = round((float) $order->amount, 2);
+        return [
+            'has_invoices' => false,
+            'subtotal' => $fallback,
+            'tax_amount' => 0.0,
+            'total' => $fallback,
+        ];
+    }
+
+    $consolidated = collect();
+    $serviceInvoices = collect();
+    $otherInvoices = collect();
+
+    foreach ($invoices as $inv) {
+        $notes = (string) ($inv->notes ?? '');
+        $isConsolidated = str_starts_with($notes, 'Consolidated');
+        $isServiceInv = !$isConsolidated && (
+            str_contains($notes, 'Service Invoice:') ||
+            ($inv->items->where('is_extra', false)->pluck('order_service_id')->filter()->unique()->count() === 1
+                && !str_starts_with($notes, 'Add-on Service Invoice')
+                && !str_contains($notes, '(Difference)')
+                && !stripos($notes, 'Cancellation Fee')
+                && !stripos($notes, 'Reschedule Fee'))
+        );
+
+        if ($isConsolidated) {
+            $consolidated->push($inv);
+        } elseif ($isServiceInv) {
+            $serviceInvoices->push($inv);
+        } else {
+            $otherInvoices->push($inv);
+        }
+    }
+
+    // Use consolidated invoices when present so child service invoices are never double-counted;
+    // otherwise sum service invoices. Always include standalone other invoices (add-ons, upgrades, fees).
+    $billable = ($consolidated->isNotEmpty() ? $consolidated : $serviceInvoices)->merge($otherInvoices);
+
+    return [
+        'has_invoices' => true,
+        'subtotal' => round((float) $billable->sum('subtotal'), 2),
+        'tax_amount' => round((float) $billable->sum('tax_amount'), 2),
+        'total' => round((float) $billable->sum('total'), 2),
+    ];
+}
+
+/**
+ * Count non-internal notes on an order without ever exposing internal note text.
+ */
+private function countNonInternalNotes($notes): int
+{
+    if (is_string($notes)) {
+        $notes = json_decode($notes, true);
+    }
+    if (!is_array($notes)) {
+        return 0;
+    }
+
+    return count(array_filter($notes, function ($note) {
+        if (!is_array($note)) {
+            return false;
+        }
+        $isInternal = (isset($note['internal']) && ($note['internal'] === 'true' || $note['internal'] === true || $note['internal'] === '1' || $note['internal'] === 1))
+            || (isset($note['is_internal']) && ($note['is_internal'] === true || $note['is_internal'] === 'true' || $note['is_internal'] === 1 || $note['is_internal'] === '1'));
+        return !$isInternal;
+    }));
+}
+
+/**
+ * Format a date/time pair into a clean human-readable schedule phrase (e.g. "Dec 25, 2026 at 2:00 PM – 3:00 PM").
+ */
+private function formatSlotScheduleLabel(?string $date, ?string $time): string
+{
+    $dateLabel = '';
+    if (!empty($date)) {
+        try {
+            $dateLabel = Carbon::parse($date)->format('M j, Y');
+        } catch (\Throwable $e) {
+            $dateLabel = $date;
+        }
+    }
+
+    $timeLabel = '';
+    if (!empty($time)) {
+        $parts = array_map('trim', explode('-', $time, 2));
+        $formattedParts = [];
+        foreach ($parts as $part) {
+            if ($part === '') {
+                continue;
+            }
+            try {
+                $formattedParts[] = Carbon::parse($part)->format('g:i A');
+            } catch (\Throwable $e) {
+                $formattedParts[] = $part;
+            }
+        }
+        $timeLabel = implode(' – ', $formattedParts);
+    }
+
+    return trim($dateLabel . ($dateLabel && $timeLabel ? ' at ' : '') . $timeLabel);
+}
+
+/**
+ * Build organized, human-readable email payload (sections, flat summary, and template placeholders).
+ */
+private function buildOrderUpdateEmailPayload(array $changes, Order $order, array $oldLineItemDiscounts = []): array
+{
+    $sections = [];
+    $flatSummary = [];
+
+    $actorUser = auth()->user();
+    if ($actorUser instanceof \App\Models\User) {
+        $actor = 'Admin';
+    } elseif ($actorUser instanceof \App\Models\Vendor) {
+        $actor = trim(($actorUser->first_name ?? '') . ' ' . ($actorUser->last_name ?? '')) ?: 'Vendor';
+    } elseif ($actorUser instanceof \App\Models\Agent) {
+        $actor = trim(($actorUser->first_name ?? '') . ' ' . ($actorUser->last_name ?? '')) ?: 'Agent';
+    } else {
+        $actor = 'Admin';
+    }
+
+    // 1. Services
+    $serviceItems = [];
+    $servicesAddedNames = [];
+    foreach ($changes['services_added'] ?? [] as $svc) {
+        $name = $svc['service_name'] ?? 'Service';
+        $servicesAddedNames[] = $name;
+        $amountStr = isset($svc['amount']) ? ' ($' . number_format((float) $svc['amount'], 2) . ')' : '';
+        $text = "{$actor} has added {$name}{$amountStr} to the order.";
+        $serviceItems[] = [
+            'badge' => 'Added',
+            'label' => $name,
+            'detail' => $amountStr ? trim($amountStr, ' ()') : null,
+            'text' => $text,
+            'service_id' => $svc['service_id'] ?? null,
+            'vendor_ids' => array_values(array_filter([$svc['vendor_id'] ?? null])),
+        ];
+        $flatSummary[] = $text;
+    }
+
+    $servicesRemovedNames = [];
+    foreach ($changes['services_removed'] ?? [] as $svc) {
+        $name = $svc['service_name'] ?? 'Service';
+        $servicesRemovedNames[] = $name;
+        $text = "{$actor} has removed {$name} from the order.";
+        $serviceItems[] = [
+            'badge' => 'Removed',
+            'label' => $name,
+            'text' => $text,
+            'service_id' => $svc['service_id'] ?? null,
+            'vendor_ids' => array_values(array_filter([$svc['vendor_id'] ?? null])),
+        ];
+        $flatSummary[] = $text;
+    }
+
+    $currentMeta = is_string($order->meta) ? (json_decode($order->meta, true) ?? []) : ($order->meta ?? []);
+    $newLineItemDiscounts = is_array($currentMeta['line_item_discounts'] ?? null) ? $currentMeta['line_item_discounts'] : [];
+
+    $servicesModifiedStrings = [];
+    foreach ($changes['services_modified'] ?? [] as $svc) {
+        $name = $svc['service_name'] ?? 'Service';
+        $osId = $svc['order_service_id'] ?? ($svc['order_service']->id ?? null);
+        $oldOpt = trim((string) ($svc['old_option_title'] ?? ''));
+        $newOpt = trim((string) ($svc['new_option_title'] ?? ''));
+        $optionChanged = $oldOpt !== '' && $newOpt !== '' && strcasecmp($oldOpt, $newOpt) !== 0;
+
+        $oldAmt = isset($svc['old_amount']) ? (float) $svc['old_amount'] : null;
+        $newAmt = isset($svc['new_amount']) ? (float) $svc['new_amount'] : null;
+        $oldDisc = ($osId && isset($oldLineItemDiscounts[$osId]['amount'])) ? (float) $oldLineItemDiscounts[$osId]['amount'] : 0.0;
+        $newDisc = ($osId && isset($newLineItemDiscounts[$osId]['amount'])) ? (float) $newLineItemDiscounts[$osId]['amount'] : 0.0;
+        $hasDiscount = ($oldDisc > 0.009 || $newDisc > 0.009);
+
+        $oldEffective = $oldAmt !== null ? max(0.0, round($oldAmt - $oldDisc, 2)) : null;
+        $newEffective = $newAmt !== null ? max(0.0, round($newAmt - $newDisc, 2)) : null;
+        $priceChangedForSvc = $oldEffective !== null && $newEffective !== null && abs($oldEffective - $newEffective) >= 0.01;
+
+        if ($optionChanged && $priceChangedForSvc) {
+            $oldFmt = '$' . number_format($oldEffective, 2);
+            $newFmt = '$' . number_format($newEffective, 2);
+            $discNote = $hasDiscount ? ' after discount' : '';
+            $text = "{$actor} has updated {$name} from {$oldOpt} to {$newOpt} ({$oldFmt} to {$newFmt}{$discNote}).";
+        } elseif ($optionChanged) {
+            $text = "{$actor} has updated {$name} from {$oldOpt} to {$newOpt}.";
+        } elseif ($priceChangedForSvc) {
+            $oldFmt = '$' . number_format($oldEffective, 2);
+            $newFmt = '$' . number_format($newEffective, 2);
+            $discNote = $hasDiscount ? ' after discount' : '';
+            $text = "{$actor} has updated {$name} from {$oldFmt} to {$newFmt}{$discNote}.";
+        } else {
+            $text = "{$actor} has updated {$name}.";
+        }
+
+        $servicesModifiedStrings[] = $text;
+        $serviceItems[] = [
+            'badge' => 'Updated',
+            'label' => $name,
+            'text' => $text,
+            'service_id' => $svc['service_id'] ?? null,
+            'vendor_ids' => array_values(array_unique(array_filter([$svc['vendor_id'] ?? null, $svc['old_vendor_id'] ?? null]))),
+        ];
+        $flatSummary[] = $text;
+    }
+
+    if (!empty($serviceItems)) {
+        $sections[] = ['title' => 'Services', 'key' => 'services', 'items' => $serviceItems];
+    }
+
+    // 2. Schedule / Slots
+    // Pair removed + added slots for the same service as a single reschedule
+    // (some frontend edits replace a slot without passing the previous slot's UUID).
+    $rawAddedSlots = array_values($changes['slots_added'] ?? []);
+    $rawRemovedSlots = array_values($changes['slots_removed'] ?? []);
+    $modifiedSlots = array_values($changes['slots_modified'] ?? []);
+
+    $matchedAddedIndexes = [];
+    $remainingRemovedSlots = [];
+
+    foreach ($rawRemovedSlots as $remSlot) {
+        $remService = strtolower(trim((string) ($remSlot['service_name'] ?? '')));
+        $matchIdx = null;
+        if ($remService !== '') {
+            foreach ($rawAddedSlots as $idx => $addSlot) {
+                if (isset($matchedAddedIndexes[$idx])) {
+                    continue;
+                }
+                $addService = strtolower(trim((string) ($addSlot['service_name'] ?? '')));
+                if ($addService === $remService) {
+                    $matchIdx = $idx;
+                    break;
+                }
+            }
+        }
+
+        if ($matchIdx !== null) {
+            $addSlot = $rawAddedSlots[$matchIdx];
+            $matchedAddedIndexes[$matchIdx] = true;
+            $modifiedSlots[] = [
+                'service_id' => $addSlot['service_id'] ?? ($remSlot['service_id'] ?? null),
+                'vendor_id' => $addSlot['vendor_id'] ?? null,
+                'old_vendor_id' => $remSlot['vendor_id'] ?? null,
+                'service_name' => $addSlot['service_name'] ?? ($remSlot['service_name'] ?? 'Service'),
+                'vendor_name' => $addSlot['vendor_name'] ?? '',
+                'old_vendor_name' => $remSlot['vendor_name'] ?? '',
+                'date' => $addSlot['date'] ?? null,
+                'time' => $addSlot['time'] ?? null,
+                'old_date' => $remSlot['date'] ?? null,
+                'old_time' => $remSlot['time'] ?? null,
+            ];
+        } else {
+            $remainingRemovedSlots[] = $remSlot;
+        }
+    }
+
+    $remainingAddedSlots = [];
+    foreach ($rawAddedSlots as $idx => $addSlot) {
+        if (!isset($matchedAddedIndexes[$idx])) {
+            $remainingAddedSlots[] = $addSlot;
+        }
+    }
+
+    $scheduleItems = [];
+    $slotsAddedStrings = [];
+    foreach ($remainingAddedSlots as $slot) {
+        $svcName = $slot['service_name'] ?? 'Service';
+        $when = $this->formatSlotScheduleLabel($slot['date'] ?? null, $slot['time'] ?? null);
+        $text = $when
+            ? "{$actor} has scheduled an appointment for {$svcName} on {$when}."
+            : "{$actor} has scheduled an appointment for {$svcName}.";
+        $slotsAddedStrings[] = $text;
+        $scheduleItems[] = [
+            'badge' => 'Scheduled',
+            'label' => $svcName,
+            'text' => $text,
+            'service_id' => $slot['service_id'] ?? null,
+            'vendor_ids' => array_values(array_filter([$slot['vendor_id'] ?? null])),
+        ];
+        $flatSummary[] = $text;
+    }
+
+    $slotsModifiedStrings = [];
+    foreach ($modifiedSlots as $slot) {
+        $svcName = $slot['service_name'] ?? 'Service';
+        $oldWhen = $this->formatSlotScheduleLabel($slot['old_date'] ?? null, $slot['old_time'] ?? null);
+        $newWhen = $this->formatSlotScheduleLabel($slot['date'] ?? null, $slot['time'] ?? null);
+        $oldVendor = trim((string) ($slot['old_vendor_name'] ?? ''));
+        $newVendor = trim((string) ($slot['vendor_name'] ?? ''));
+        $vendorChanged = $oldVendor !== '' && $newVendor !== '' && $oldVendor !== $newVendor;
+        $timeChanged = $oldWhen !== '' && $newWhen !== '' && $oldWhen !== $newWhen;
+
+        if ($timeChanged) {
+            $text = "{$actor} has rescheduled the appointment for {$svcName} from {$oldWhen} to {$newWhen}.";
+            if ($vendorChanged) {
+                $text .= " The assigned vendor was also changed from {$oldVendor} to {$newVendor}.";
+            }
+            $slotsModifiedStrings[] = $text;
+            $scheduleItems[] = [
+                'badge' => 'Rescheduled',
+                'label' => $svcName,
+                'text' => $text,
+                'service_id' => $slot['service_id'] ?? null,
+                'vendor_ids' => array_values(array_unique(array_filter([$slot['vendor_id'] ?? null, $slot['old_vendor_id'] ?? null]))),
+            ];
+            $flatSummary[] = $text;
+        } elseif ($vendorChanged) {
+            $text = "{$actor} has reassigned {$svcName} from {$oldVendor} to {$newVendor}.";
+            $slotsModifiedStrings[] = $text;
+            $scheduleItems[] = [
+                'badge' => 'Reassigned',
+                'label' => $svcName,
+                'text' => $text,
+                'service_id' => $slot['service_id'] ?? null,
+                'vendor_ids' => array_values(array_unique(array_filter([$slot['vendor_id'] ?? null, $slot['old_vendor_id'] ?? null]))),
+            ];
+            $flatSummary[] = $text;
+        } else {
+            $text = $newWhen
+                ? "{$actor} has updated the appointment for {$svcName} ({$newWhen})."
+                : "{$actor} has updated the appointment for {$svcName}.";
+            $slotsModifiedStrings[] = $text;
+            $scheduleItems[] = [
+                'badge' => 'Updated',
+                'label' => $svcName,
+                'text' => $text,
+                'service_id' => $slot['service_id'] ?? null,
+                'vendor_ids' => array_values(array_unique(array_filter([$slot['vendor_id'] ?? null, $slot['old_vendor_id'] ?? null]))),
+            ];
+            $flatSummary[] = $text;
+        }
+    }
+
+    $slotsRemovedStrings = [];
+    foreach ($remainingRemovedSlots as $slot) {
+        $svcName = $slot['service_name'] ?? 'Service';
+        $when = $this->formatSlotScheduleLabel($slot['date'] ?? null, $slot['time'] ?? null);
+        $text = $when
+            ? "{$actor} has cancelled the appointment for {$svcName} scheduled for {$when}."
+            : "{$actor} has cancelled the appointment for {$svcName}.";
+        $slotsRemovedStrings[] = $text;
+        $scheduleItems[] = [
+            'badge' => 'Cancelled',
+            'label' => $svcName,
+            'text' => $text,
+            'service_id' => $slot['service_id'] ?? null,
+            'vendor_ids' => array_values(array_filter([$slot['vendor_id'] ?? null])),
+        ];
+        $flatSummary[] = $text;
+    }
+
+    if (!empty($scheduleItems)) {
+        $sections[] = ['title' => 'Schedule', 'key' => 'schedule', 'items' => $scheduleItems];
+    }
+
+    // 3. Package
+    $packageChangeText = '';
+    if (!empty($changes['package_changed'])) {
+        $oldPkg = $changes['old_package'] ?? null;
+        $newPkg = $changes['new_package'] ?? null;
+        if ($newPkg && !$oldPkg) {
+            $packageChangeText = "{$actor} has applied the {$newPkg} package.";
+            $pkgItem = ['badge' => 'Applied', 'label' => $newPkg, 'text' => $packageChangeText];
+        } elseif (!$newPkg && $oldPkg) {
+            $packageChangeText = "{$actor} has removed the {$oldPkg} package.";
+            $pkgItem = ['badge' => 'Removed', 'label' => $oldPkg, 'text' => $packageChangeText];
+        } else {
+            $packageChangeText = "{$actor} has changed the package from {$oldPkg} to {$newPkg}.";
+            $pkgItem = ['badge' => 'Changed', 'label' => 'Package', 'text' => $packageChangeText];
+        }
+        $sections[] = ['title' => 'Package', 'key' => 'package', 'items' => [$pkgItem]];
+        $flatSummary[] = $packageChangeText;
+    }
+
+    // 4. Late Fees (reschedule / cancellation)
+    $feeItems = [];
+    if (!empty($changes['reschedule_fee']) && (float) $changes['reschedule_fee'] > 0) {
+        $feeFmt = '$' . number_format((float) $changes['reschedule_fee'], 2);
+        $feeText = "A late reschedule fee of {$feeFmt} has been applied due to the late reschedule.";
+        $feeItems[] = [
+            'badge' => 'Late Fee',
+            'label' => 'Late Reschedule Fee',
+            'text' => $feeText,
+        ];
+        $flatSummary[] = $feeText;
+    }
+    if (!empty($changes['cancellation_fee']) && (float) $changes['cancellation_fee'] > 0) {
+        $feeFmt = '$' . number_format((float) $changes['cancellation_fee'], 2);
+        $feeText = "A late cancellation fee of {$feeFmt} has been applied due to the late cancellation.";
+        $feeItems[] = [
+            'badge' => 'Late Fee',
+            'label' => 'Late Cancellation Fee',
+            'text' => $feeText,
+        ];
+        $flatSummary[] = $feeText;
+    }
+    if (!empty($feeItems)) {
+        $sections[] = ['title' => 'Fees', 'key' => 'fees', 'items' => $feeItems];
+    }
+
+    // 5. Pricing (invoice-based; single clean total bullet + small total tax note in brackets if applicable)
+    $priceChanged = !empty($changes['price_changed']);
+    $oldAmount = round((float) ($changes['old_amount'] ?? 0), 2);
+    $newAmount = round((float) ($changes['new_amount'] ?? $order->amount), 2);
+    $oldSub = round((float) ($changes['old_subtotal'] ?? $oldAmount), 2);
+    $newSub = round((float) ($changes['new_subtotal'] ?? $newAmount), 2);
+    $oldTax = round((float) ($changes['old_tax_amount'] ?? 0), 2);
+    $newTax = round((float) ($changes['new_tax_amount'] ?? 0), 2);
+    $usesInvoice = !empty($changes['uses_invoice_totals']);
+
+    if ($priceChanged) {
+        $totalText = 'Order total has changed from $' . number_format($oldAmount, 2) . ' to $' . number_format($newAmount, 2) . '.';
+        $taxNote = ($usesInvoice && $newTax > 0) ? 'incl. $' . number_format($newTax, 2) . ' tax' : null;
+        $pricingItems = [[
+            'badge' => 'Total',
+            'label' => 'Order Total',
+            'text' => $totalText,
+            'tax_note' => $taxNote,
+        ]];
+        $flatSummary[] = $totalText . ($taxNote ? " ({$taxNote})" : '');
+        $sections[] = ['title' => 'Pricing', 'key' => 'pricing', 'items' => $pricingItems];
+    }
+
+    // 5. Notes (non-internal count only)
+    $notesUpdatedText = '';
+    if (!empty($changes['notes_added_count'])) {
+        $count = (int) $changes['notes_added_count'];
+        $notesUpdatedText = $count === 1
+            ? "{$actor} has added a new note to the order."
+            : "{$actor} has added {$count} new notes to the order.";
+        $sections[] = [
+            'title' => 'Notes',
+            'key' => 'notes',
+            'items' => [['badge' => 'Added', 'label' => $notesUpdatedText, 'text' => $notesUpdatedText]],
+        ];
+        $flatSummary[] = $notesUpdatedText;
+    }
+
+    if (empty($flatSummary)) {
+        $flatSummary[] = "{$actor} has updated the order details.";
+    }
+
+    return [
+        'changes_summary' => $flatSummary,
+        'changes_sections' => $sections,
+        'email_changes' => [
+            'services_added' => $servicesAddedNames,
+            'services_removed' => $servicesRemovedNames,
+            'services_modified' => $servicesModifiedStrings,
+            'slots_added' => $slotsAddedStrings,
+            'slots_modified' => $slotsModifiedStrings,
+            'slots_removed' => $slotsRemovedStrings,
+            'package_change' => $packageChangeText,
+            'notes_updated' => $notesUpdatedText,
+            'price_changed' => $priceChanged,
+            'old_amount' => $oldAmount,
+            'new_amount' => $newAmount,
+            'old_subtotal' => $oldSub,
+            'new_subtotal' => $newSub,
+            'old_tax_amount' => $oldTax,
+            'new_tax_amount' => $newTax,
+            'uses_invoice_totals' => $usesInvoice,
+        ],
+    ];
 }
 
 /**
@@ -4002,6 +4529,73 @@ private function createOrderNotification($order, array $changes)
                 'success' => false,
                 'message' => 'No approved media files or links found to send. Please make sure files are uploaded and approved before sending to the client.',
             ], 422);
+        }
+
+        // Auto-select (is_agent_approved = true) admin-approved photos when count <= package quantity.
+        // If count > package quantity, leave them for the agent to select manually.
+        try {
+            $orderServicesToCheck = $targetOrderService
+                ? collect([$targetOrderService])
+                : $order->services;
+
+            $autoReprocessPhotoIds = [];
+            foreach ($orderServicesToCheck as $os) {
+                $svc = $os->service;
+                if (!$svc) {
+                    continue;
+                }
+                $sName = strtolower((string) ($svc->name ?? ''));
+                $cName = strtolower((string) ($svc->category?->name ?? ''));
+                $optTitle = strtolower((string) ($os->option?->title ?? ''));
+
+                $isQuote = str_contains($sName, 'quote') || str_contains($optTitle, 'free quote') || str_contains($sName, 'free');
+                $isFloorPlan = str_contains($sName, 'floor') || str_contains($cName, 'floor');
+                $isPrintFlyer = !$isQuote && (str_contains($cName, 'print') || str_contains($sName, 'flyer') || str_contains($sName, 'feature sheet') || str_contains($sName, 'print'));
+
+                if ($isQuote || $isFloorPlan) {
+                    continue;
+                }
+
+                $packageQty = $isPrintFlyer ? 1 : (int) ($os->option?->quantity ?? 0);
+                if ($packageQty <= 0) {
+                    continue;
+                }
+
+                $approvedPhotos = TourFile::where('tour_id', $tour->id)
+                    ->where('service_id', $os->service_id)
+                    ->where('type', 'photo')
+                    ->where('is_admin_approved', true)
+                    ->where('is_hidden', false)
+                    ->get();
+
+                if ($approvedPhotos->isNotEmpty() && $approvedPhotos->count() <= $packageQty) {
+                    $toApprove = $approvedPhotos->filter(fn ($f) => !$f->is_agent_approved);
+                    if ($toApprove->isNotEmpty()) {
+                        $toApproveIds = $toApprove->pluck('id')->all();
+                        TourFile::whereIn('id', $toApproveIds)->update(['is_agent_approved' => true]);
+
+                        if (!$order->release_media_before_payment) {
+                            foreach ($toApprove as $photoFile) {
+                                if ($photoFile->is_paid) {
+                                    $autoReprocessPhotoIds[] = $photoFile->id;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!empty($autoReprocessPhotoIds)) {
+                \App\Services\MediaProcessingService::dispatchOrderReprocessing(
+                    $order,
+                    true,
+                    array_values(array_unique($autoReprocessPhotoIds))
+                );
+            }
+        } catch (\Throwable $autoApproveErr) {
+            Log::warning('Failed auto agent-approving photos on sendMediaToClient: ' . $autoApproveErr->getMessage(), [
+                'order_id' => $order->id,
+            ]);
         }
 
         // Mark corresponding OrderService(s) as completed

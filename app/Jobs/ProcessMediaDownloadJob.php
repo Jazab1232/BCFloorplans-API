@@ -24,6 +24,7 @@ class ProcessMediaDownloadJob implements ShouldQueue
     public $timeout = 600; // 10 minutes
     protected array $tempFiles = [];
     protected array $directDownloads = [];
+    protected array $usedFileNames = [];
 
     /**
      * Create a new job instance.
@@ -42,6 +43,8 @@ class ProcessMediaDownloadJob implements ShouldQueue
     public function handle(ImageResizeService $resizer): void
     {
         $this->downloadJob->update(['status' => 'processing']);
+        $this->usedFileNames = [];
+        $this->directDownloads = [];
         $tmpZip = tempnam(sys_get_temp_dir(), 'bcf_down_');
         $zip = new ZipArchive();
 
@@ -214,18 +217,31 @@ class ProcessMediaDownloadJob implements ShouldQueue
         if (strtolower($size) === 'mls') {
             // Real Estate Board / Paragon standard: MLS# + Picture number (e.g. C8071918-28.jpg, R3017171-1.jpg)
             if (!empty($mlsNumber)) {
-                $fileName = "{$mlsNumber}-{$pictureNumber}.{$ext}";
+                $baseName = "{$mlsNumber}-{$pictureNumber}";
             } else {
-                $fileName = "{$propertyAddress}-{$pictureNumber}.{$ext}";
+                $baseName = "{$propertyAddress}-{$pictureNumber}";
             }
         } else {
             // Standard downloads (Original, Large, Small): [Address]-[CustomTitle or Index].[ext]
             if ($hasCustomName && !empty($customName)) {
-                $fileName = "{$propertyAddress}-{$customName}.{$ext}";
+                $baseName = "{$propertyAddress}-{$customName}";
             } else {
-                $fileName = "{$propertyAddress}-{$pictureNumber}.{$ext}";
+                $baseName = "{$propertyAddress}-{$pictureNumber}";
             }
         }
+
+        // Ensure ZIP entry filename is unique (case-insensitive) so ZipArchive never silently overwrites duplicates
+        $fileName = "{$baseName}.{$ext}";
+        $lowerName = strtolower($fileName);
+        if (isset($this->usedFileNames[$lowerName])) {
+            $suffix = 2;
+            do {
+                $fileName = "{$baseName}-{$suffix}.{$ext}";
+                $lowerName = strtolower($fileName);
+                $suffix++;
+            } while (isset($this->usedFileNames[$lowerName]));
+        }
+        $this->usedFileNames[$lowerName] = true;
 
         // If it's a huge video, don't zip it. Provide direct link instead.
         if ($isLargeVideo) {

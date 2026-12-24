@@ -18,17 +18,28 @@ class OrderUpdated extends Mailable
     public $recipientName;
     public $recipientRole;
     public $changes;
+    public $changesSections;
+    public $invoiceTotals;
     public $showInternalNotes;
 
     /**
      * Create a new message instance.
      */
-    public function __construct(Order $order, string $recipientName, string $recipientRole = 'agent', array $changes = [], bool $showInternalNotes = false)
-    {
+    public function __construct(
+        Order $order,
+        string $recipientName,
+        string $recipientRole = 'agent',
+        array $changes = [],
+        bool $showInternalNotes = false,
+        array $changesSections = [],
+        array $invoiceTotals = []
+    ) {
         $this->order = $order;
         $this->recipientName = $recipientName;
         $this->recipientRole = $recipientRole;
         $this->changes = $changes;
+        $this->changesSections = $changesSections;
+        $this->invoiceTotals = $invoiceTotals;
         $this->showInternalNotes = $showInternalNotes;
     }
 

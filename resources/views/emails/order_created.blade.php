@@ -129,7 +129,7 @@
     <div style="background-color: #F9FAFB; padding: 20px; border-radius: 8px; border: 1px solid #E5E7EB; margin-bottom: 20px;">
         <h3 style="font-size: 15px; margin: 0 0 12px; color: #111827; border-bottom: 1px solid #E5E7EB; padding-bottom: 8px;">Scheduled Appointments</h3>
         @foreach($order->slots as $slot)
-        <div style="padding: 8px 0; border-bottom: 1px solid #E5E7EB; font-size: 14px;">
+        <div style="padding: 10px 0; {{ !$loop->last ? 'border-bottom: 1px solid #E5E7EB;' : '' }} font-size: 14px;">
             <p style="margin: 0 0 4px; font-weight: bold; color: #111827;">{{ $slot->service->name ?? 'Service' }}</p>
             <p style="margin: 0 0 2px; color: #4B5563;">Date: {{ \Carbon\Carbon::parse($slot->date)->format('F j, Y') }}</p>
             <p style="margin: 0 0 2px; color: #4B5563;">Time: {{ $slot->start_time }} - {{ $slot->end_time }}</p>

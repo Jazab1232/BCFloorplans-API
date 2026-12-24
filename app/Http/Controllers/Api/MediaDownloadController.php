@@ -42,20 +42,22 @@ class MediaDownloadController extends Controller
         $uuids = collect($files)->pluck('uuid');
 
         if (!$isAdminOrVendor) {
-            $unpaidFiles = TourFile::whereIn('uuid', $uuids)->get()->filter(function ($f) {
-                $order = $f->tour?->order;
-
-                if ($order && $order->release_media_before_payment) {
+            $unauthorizedFiles = TourFile::whereIn('uuid', $uuids)->get()->filter(function ($f) {
+                if ($f->is_complimentary) {
                     return false;
                 }
 
-                return !$f->is_paid && !$f->is_complimentary;
+                $order = $f->tour?->order;
+                $isReleased = $order && (bool) $order->release_media_before_payment;
+                $isAuthorized = ((bool) $f->is_paid || $isReleased) && (bool) $f->is_agent_approved;
+
+                return !$isAuthorized;
             });
 
-            if ($unpaidFiles->isNotEmpty()) {
+            if ($unauthorizedFiles->isNotEmpty()) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Payment or authorization required to download one or more selected files.',
+                    'message' => 'Payment and media selection required to download one or more selected files.',
                 ], 403);
             }
         }
