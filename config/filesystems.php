@@ -61,6 +61,19 @@ return [
             'visibility' => 'public',
         ],
 
+        'legacy_s3' => [
+            'driver' => 's3',
+            'key' => env('LEGACY_AWS_ACCESS_KEY_ID'),
+            'secret' => env('LEGACY_AWS_SECRET_ACCESS_KEY'),
+            'region' => env('LEGACY_AWS_DEFAULT_REGION', 'us-west-2'),
+            'bucket' => env('LEGACY_AWS_BUCKET'),
+            'url' => env('LEGACY_AWS_URL'),
+            'endpoint' => env('LEGACY_AWS_ENDPOINT'),
+            'use_path_style_endpoint' => env('LEGACY_AWS_USE_PATH_STYLE_ENDPOINT', false),
+            'throw' => false,
+            'report' => false,
+        ],
+
         'mls_ftp' => [
             'driver' => env('MLS_FTP_DRIVER', 'sftp'), // ftp or sftp
             'host' => preg_replace('#^https?://#i', '', trim((string) env('MLS_FTP_HOST', ''))),

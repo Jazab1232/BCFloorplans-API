@@ -49,6 +49,7 @@ use App\Http\Controllers\Api\TaxSettingsController;
 
 use App\Http\Controllers\Api\DomainController;
 use App\Http\Controllers\Api\BrandingController;
+use App\Http\Controllers\Api\LegacyMigrationController;
 
 Route::get('domains/resolve', [DomainController::class, 'resolve']);
 
@@ -79,6 +80,7 @@ Route::group(["middleware" => ["auth.any:api,agent-api,subaccount-api,vendor-api
     Route::get('/organizations/{uuid}/branding', [BrandingController::class, 'show']);
     // BYO Stripe — update per-org Stripe credentials (super admin only in practice)
     Route::patch('/organizations/{uuid}/stripe-keys', [OrganizationController::class, 'updateStripeKeys']);
+    Route::get('/stripe/mode', [OrganizationController::class, 'stripeMode']);
 
     Route::get('/settings', [SettingsController::class, 'index']);
     Route::get('/tax-settings', [TaxSettingsController::class, 'show']);
@@ -310,6 +312,26 @@ Route::group(["middleware" => ["auth:api", "resolve.org"]], function () {
     Route::post('admin/media-jobs/retry', [MediaJobController::class, 'retry']);
     Route::post('admin/media-jobs/bulk', [MediaJobController::class, 'bulkProcess']);
 
+    // Legacy Platform Data Migration Control Center (Super Admin / Org Admin only)
+    Route::prefix('admin/legacy-migration')->group(function () {
+        Route::get('preflight', [LegacyMigrationController::class, 'preflight']);
+        Route::get('mappings', [LegacyMigrationController::class, 'mappings']);
+        Route::post('mappings/discover', [LegacyMigrationController::class, 'discoverMappings']);
+        Route::put('mappings', [LegacyMigrationController::class, 'saveMappings']);
+        Route::get('mappings/export', [LegacyMigrationController::class, 'exportMappings']);
+        Route::post('mappings/import', [LegacyMigrationController::class, 'importMappings']);
+        Route::post('preview', [LegacyMigrationController::class, 'preview']);
+        Route::get('runs', [LegacyMigrationController::class, 'listRuns']);
+        Route::post('runs', [LegacyMigrationController::class, 'startRun']);
+        Route::get('runs/{uuid}', [LegacyMigrationController::class, 'showRun']);
+        Route::post('runs/{uuid}/process-chunk', [LegacyMigrationController::class, 'processChunk']);
+        Route::post('runs/{uuid}/cancel', [LegacyMigrationController::class, 'cancelRun']);
+        Route::get('runs/{uuid}/rollback-preview', [LegacyMigrationController::class, 'rollbackPreview']);
+        Route::post('runs/{uuid}/rollback', [LegacyMigrationController::class, 'executeRollback']);
+        Route::get('runs/{uuid}/logs', [LegacyMigrationController::class, 'logs']);
+        Route::post('verify', [LegacyMigrationController::class, 'verify']);
+    });
+
     // Role/Permission management - admin only
     Route::delete('permissions/{id}', [RolePermissionController::class, 'deletePermission']);
     Route::post('roles', [RolePermissionController::class, 'createRole']);
@@ -428,6 +450,9 @@ Route::group(["middleware" => ["auth:api", "resolve.org"]], function () {
         // Sync Management
         Route::get('sync/queue', [QuickBooksController::class, 'getSyncQueue']);
         Route::post('sync/retry', [QuickBooksController::class, 'retryFailedSyncs']);
+        Route::post('sync/selected', [QuickBooksController::class, 'syncSelected']);
+        Route::post('sync/skip', [QuickBooksController::class, 'skipSelected']);
+        Route::post('sync/unskip', [QuickBooksController::class, 'unskipSelected']);
         Route::get('sync/order-status', [QuickBooksController::class, 'getOrderSyncStatus']);
 
         // QB Sync Logs
@@ -599,7 +624,7 @@ Route::get('/stripe/onboard/success', [VendorStripeConnectController::class, 'on
 Route::get('/stripe/onboard/refresh', [VendorStripeConnectController::class, 'onboardingRefresh']);
 // Route::post('/stripe/webhook', [StripeWebhookController::class, 'handleWebhook']);
 
-Route::post('/webhook/stripe/agentpayment', [StripeAgentWebhookController::class, 'handleWebhook']);
+Route::post('/webhook/stripe/agentpayment/{organizationUuid?}', [StripeAgentWebhookController::class, 'handleWebhook']);
 
     Route::get('/quickbooks/callback', [QuickBooksController::class, 'callback']);
 

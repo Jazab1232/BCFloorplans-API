@@ -17,14 +17,16 @@ return new class extends Migration
             $table->foreignId('agent_id')->nullable()->constrained('agents')->onDelete('cascade');
         });
 
-        $defaultAgentId = DB::table('agents')->value('id');
-        if (!$defaultAgentId) {
-            throw new Exception('No agent exists to assign as default.');
-        }
+        if (DB::table('properties')->whereNull('agent_id')->exists()) {
+            $defaultAgentId = DB::table('agents')->value('id');
+            if (!$defaultAgentId) {
+                throw new Exception('No agent exists to assign as default.');
+            }
 
-        DB::table('properties')->whereNull('agent_id')->update([
-            'agent_id' => $defaultAgentId
-        ]);
+            DB::table('properties')->whereNull('agent_id')->update([
+                'agent_id' => $defaultAgentId
+            ]);
+        }
 
         Schema::table('properties', function (Blueprint $table) {
             $table->foreignId('agent_id')->nullable(false)->change();

@@ -24,7 +24,7 @@ class AdminStripePaymentController extends Controller
     /**
      * Create notification for vendor payment
      */
-    private function createVendorPaymentNotification($vendor, $services, $transfer, bool $isBulk, ?string $vendorPaymentUuid = null, ?int $vendorPaymentId = null): void
+    private function createVendorPaymentNotification($vendor, $services, $transfer, bool $isBulk, ?string $vendorPaymentUuid = null, ?int $vendorPaymentId = null, ?Organization $organization = null): void
     {
         try {
             // Get authenticated user for creator context
@@ -90,7 +90,7 @@ class AdminStripePaymentController extends Controller
                         'service_count' => $serviceCount,
                         'status' => 'Payment Transferred',
                         'timestamp' => now()->format('Y-m-d H:i:s'),
-                        'receipt_url' => rtrim(env('STRIPE_DASHBOARD_URL'), '/') . '/' . $transfer->id,
+                        'receipt_url' => StripeResolverService::dashboardTransferUrl($organization, $transfer->id),
                     ],
                 ],
                 'metadata' => [
@@ -219,34 +219,72 @@ class AdminStripePaymentController extends Controller
         // ------------------------------
         // STRIPE TRANSFER
         // ------------------------------
-        // BYO Stripe: resolve org from the first order service's order so we
-        // use the correct Stripe account for this vendor transfer.
-        $firstService = DB::table('order_services')
-            ->whereIn('uuid', $orderServiceUuids)
-            ->first();
-        $organization = null;
-        if ($firstService && $firstService->order_id) {
-            $order = Order::find($firstService->order_id);
-            if ($order && $order->organization_id) {
-                $organization = Organization::find($order->organization_id);
-            }
+        // BYO Stripe: verify all services belong to the same organization and resolve
+        // the correct Stripe account for this vendor transfer.
+        $orderIds = $services->pluck('order_id')->filter()->unique()->values();
+        $orderOrgIds = $orderIds->isNotEmpty()
+            ? Order::withoutGlobalScopes()
+                ->whereIn('id', $orderIds)
+                ->pluck('organization_id')
+                ->filter()
+                ->unique()
+                ->values()
+            : collect();
+
+        if ($orderOrgIds->count() > 1) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Bulk vendor payout cannot mix order services from multiple organizations.',
+            ], 422);
         }
 
-        Stripe::setApiKey(StripeResolverService::secretKeyForOrganization($organization));
+        $organizationId = $orderOrgIds->first() ?? $vendor->organization_id;
+        $organization = $organizationId ? Organization::find($organizationId) : null;
+
+        if (!StripeResolverService::isUsingOwnStripe($organization)) {
+            return (new \App\Exceptions\OrganizationStripeNotConfiguredException())->render($request);
+        }
+
+        $stripe = StripeResolverService::clientForOrganization($organization);
 
         try {
-            $transfer = Transfer::create([
-                'amount'      => $request->amount * 100,
+            $transfer = $stripe->transfers->create([
+                'amount'      => intval(round((float) $request->amount * 100)),
                 'currency'    => 'usd',
                 'destination' => $vendor->stripe_account_id,
                 'metadata'    => [
-                    'vendor_uuid' => $vendor->uuid,
-                    'type'        => 'vendor_payout',
+                    'vendor_uuid'     => $vendor->uuid,
+                    'organization_id' => $organization ? (string) $organization->id : '',
+                    'type'            => 'vendor_payout',
                 ],
             ]);
 
-            $invoiceUrl = rtrim(env('STRIPE_DASHBOARD_URL'), '/') . '/' . $transfer->id;
+            $invoiceUrl = StripeResolverService::dashboardTransferUrl($organization, $transfer->id);
 
+        } catch (\Stripe\Exception\InvalidRequestException | \Stripe\Exception\PermissionException $e) {
+            foreach ($services as $service) {
+                VendorPayment::create([
+                    'vendor_uuid'        => $vendor->uuid,
+                    'order_service_uuid' => $service->uuid,
+                    'amount'             => $service->amount,
+                    'status'             => 'failed',
+                    'is_bulk'            => $isBulk,
+                    'notes'              => $e->getMessage(),
+                ]);
+            }
+
+            $lower = strtolower($e->getMessage());
+            if (str_contains($lower, 'destination') || str_contains($lower, 'no such account') || str_contains($lower, 'access')) {
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => "The vendor's connected Stripe account does not belong to this organization's Stripe account. Please ask the vendor to reconnect their Stripe account under this organization.",
+                ], 422);
+            }
+
+            return response()->json([
+                'status'  => 'error',
+                'message' => "Payment failed: " . $e->getMessage(),
+            ], 500);
         } catch (Exception $e) {
 
             // store failed payment logs
@@ -272,7 +310,7 @@ class AdminStripePaymentController extends Controller
         // ------------------------------
         try {
 
-            DB::transaction(function () use ($vendor, $services, $transfer, $invoiceUrl, $serviceUuids, $isBulk) {
+            DB::transaction(function () use ($vendor, $services, $transfer, $invoiceUrl, $serviceUuids, $isBulk, $organization) {
 
                 $description = "Payment for services [" . implode(", ", $serviceUuids) . "] via Stripe transfer {$transfer->id}";
 
@@ -310,7 +348,8 @@ class AdminStripePaymentController extends Controller
                     $transfer,
                     $isBulk,
                     $lastVendorPayment->uuid ?? null,
-                    $lastVendorPayment->id ?? null
+                    $lastVendorPayment->id ?? null,
+                    $organization
                 );
 
                 // Send email notification

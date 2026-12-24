@@ -140,9 +140,9 @@ class CleanupOrganizationData extends Command
 
         // 2. Stripe Deletion (if requested)
         if ($deleteStripe) {
-            $stripeSecret = config('services.stripe.secret') ?? env('STRIPE_SECRET');
+            $stripeSecret = \App\Services\StripeResolverService::secretKeyForOrganization($organization);
             if (empty($stripeSecret)) {
-                $this->error("❌ Stripe secret key is not configured. Skipping Stripe cleanup.");
+                $this->line("ℹ️ Organization does not have BYO Stripe configured. Skipping Stripe cleanup.");
             } else {
                 $stripe = new StripeClient($stripeSecret);
                 

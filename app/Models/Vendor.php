@@ -22,6 +22,7 @@ class Vendor extends Authenticatable
         'stripe_account_id', 'stripe_connect','pay_outside','google_access_token',
         'google_refresh_token', 'google_token_expires_at', 'google_calendar_id',
         'organization_id', 'quickbooks_vendor_id', 'quickbooks_synced_at',
+        'is_legacy_migrated', 'requires_password_setup', 'first_login_at', 'legacy_id',
     ];
 
     protected $casts = [
@@ -30,6 +31,9 @@ class Vendor extends Authenticatable
         'sync_google_calendar' => 'boolean',
         'notification_email' => 'boolean',
         'status' => 'boolean',
+        'is_legacy_migrated' => 'boolean',
+        'requires_password_setup' => 'boolean',
+        'first_login_at' => 'datetime',
     ];
 
     protected $attributes = [

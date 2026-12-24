@@ -84,6 +84,11 @@ class SyncInvoiceToQuickBooks implements ShouldQueue
             }
         }
 
+        if ($invoice->quickbooks_sync_skipped_at !== null) {
+            Log::info("QuickBooks Sync Job: Skipping excluded invoice {$invoice->id}");
+            return;
+        }
+
         // Only sync if payment was successful or invoice is marked paid / partially paid
         if ($invoice->paid_amount <= 0 && $invoice->status !== 'paid' && $invoice->status !== 'partially_paid') {
             Log::info("QuickBooks Sync Job: Skipping unpaid invoice {$invoice->id}");

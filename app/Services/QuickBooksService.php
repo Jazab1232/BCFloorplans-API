@@ -2749,7 +2749,9 @@ class QuickBooksService
         Log::info('Starting QB retry for failed syncs (queued)...');
 
         $user = Auth::user();
-        $orgId = $user ? ($user->organization_id ?? $user->organization?->id) : null;
+        $orgId = (app()->bound('current_organization_id') && app('current_organization_id'))
+            ? app('current_organization_id')
+            : ($user ? ($user->organization_id ?? $user->organization?->id) : null);
 
         $unsyncedPaymentOrderIds = AgentPayment::where('status', 'succeeded')
             ->where('amount', '>', 0)
@@ -2784,6 +2786,10 @@ class QuickBooksService
             $query->where('organization_id', $orgId);
         }
 
+        if (\Illuminate\Support\Facades\Schema::hasColumn('invoices', 'quickbooks_sync_skipped_at')) {
+            $query->whereNull('quickbooks_sync_skipped_at');
+        }
+
         $invoiceIds = $query->limit(50)->pluck('id');
 
         Log::info('QB retry: dispatching ' . $invoiceIds->count() . ' invoice jobs to queue');
@@ -2805,6 +2811,10 @@ class QuickBooksService
 
             if ($orgId) {
                 $vQuery->where('organization_id', $orgId);
+            }
+
+            if (\Illuminate\Support\Facades\Schema::hasColumn('vendor_invoices', 'quickbooks_sync_skipped_at')) {
+                $vQuery->whereNull('quickbooks_sync_skipped_at');
             }
 
             $vendorInvoiceIds = $vQuery->limit(50)->pluck('id');

@@ -143,14 +143,35 @@ class VendorController extends Controller
                         );
                     });
 
-                    // Filter out internal BCFloor platform events so they don't duplicate bookings
+                    // Filter out internal BCFloor platform events and legacy central-calendar invites so they don't duplicate bookings
                     if (is_array($events)) {
                         $knownOrderEventIds = \App\Models\OrderSlot::where('vendor_id', $vendor->id)
                             ->whereNotNull('google_event_id')
                             ->pluck('google_event_id')
                             ->toArray();
 
-                        $events = array_values(array_filter($events, function ($ev) use ($knownOrderEventIds) {
+                        // Also exclude migrated legacy BCF Google Calendar invite IDs & matching slot windows
+                        $vendorSlots = \App\Models\OrderSlot::where('vendor_id', $vendor->id)
+                            ->whereNotNull('date')
+                            ->get(['order_id', 'date', 'start_time', 'end_time', 'address']);
+
+                        $legacyOrderIds = $vendorSlots->pluck('order_id')->unique()->filter()->all();
+                        if (!empty($legacyOrderIds)) {
+                            $orderMetas = \App\Models\Order::withoutGlobalScopes()
+                                ->whereIn('id', $legacyOrderIds)
+                                ->whereNotNull('meta')
+                                ->pluck('meta');
+                            foreach ($orderMetas as $meta) {
+                                $arr = is_string($meta) ? json_decode($meta, true) : (array) $meta;
+                                $refs = $arr['legacy']['google_ref_ids'] ?? [];
+                                if (is_array($refs)) {
+                                    $knownOrderEventIds = array_merge($knownOrderEventIds, $refs);
+                                }
+                            }
+                            $knownOrderEventIds = array_values(array_unique($knownOrderEventIds));
+                        }
+
+                        $events = array_values(array_filter($events, function ($ev) use ($knownOrderEventIds, $vendorSlots) {
                             if (!empty($ev['id']) && in_array($ev['id'], $knownOrderEventIds)) {
                                 return false;
                             }
@@ -164,6 +185,29 @@ class VendorController extends Controller
                                 }
                                 if (str_contains($desc, 'Service: ') && str_contains($desc, 'Address: ') && (str_contains($desc, 'Agent Name: ') || str_contains($desc, 'Agent Phone: '))) {
                                     return false;
+                                }
+                            }
+                            // Deduplicate legacy BCF central-calendar attendee invites matching a migrated OrderSlot
+                            $evStart = $ev['start'] ?? null;
+                            $evLocation = strtolower(trim((string) ($ev['location'] ?? '')));
+                            $evDescLower = strtolower($desc);
+                            $evSummaryLower = strtolower((string) ($ev['summary'] ?? ''));
+                            $looksLikeLegacyBcf = str_contains($evDescLower, 'bcfloorplans')
+                                || str_contains($evDescLower, 'bc floor plans')
+                                || str_contains($evSummaryLower, 'bc floor');
+                            if ($evStart && ($looksLikeLegacyBcf || $evLocation !== '')) {
+                                try {
+                                    $evCarbon = Carbon::parse($evStart);
+                                    foreach ($vendorSlots as $slot) {
+                                        if ($slot->date === $evCarbon->toDateString() && substr((string) $slot->start_time, 0, 5) === $evCarbon->format('H:i')) {
+                                            $slotAddr = strtolower(trim((string) ($slot->address ?? '')));
+                                            if ($looksLikeLegacyBcf || ($evLocation !== '' && $slotAddr !== '' && (str_contains($evLocation, substr($slotAddr, 0, 12)) || str_contains($slotAddr, substr($evLocation, 0, 12))))) {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                } catch (\Throwable) {
+                                    // ignore parse failures
                                 }
                             }
                             return true;

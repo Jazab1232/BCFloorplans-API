@@ -2762,6 +2762,13 @@ class TourController extends Controller
                         'message' => 'Unauthorized: This tour does not belong to you.',
                     ], 403);
                 }
+            }
+
+            if ($request->input('payment_method') === 'stripe') {
+                $orgForStripe = $orgId ? Organization::find($orgId) : null;
+                if (!StripeResolverService::isUsingOwnStripe($orgForStripe)) {
+                    return (new \App\Exceptions\OrganizationStripeNotConfiguredException())->render($request);
+                }
             } elseif ($user instanceof SubAccount) {
                 $isAllowed = $order && (
                     str_contains((string) json_encode($order->co_agents), (string) $user->uuid) ||
@@ -2950,8 +2957,11 @@ class TourController extends Controller
 
                     $metadata = [
                         'agent_uuid' => $agent->uuid,
+                        'organization_id' => $organization ? (string) $organization->id : '',
                         'order_id' => (string) $order->id,
                         'invoice_uuid' => $invoice->uuid,
+                        'invoice_number' => (string) ($invoice->invoice_number ?? ''),
+                        'tax_amount' => (string) ($invoice->tax_amount ?? ''),
                         'amount' => (string) $invoice->total,
                         'currency' => 'cad',
                         'payment_type' => 'full',
@@ -2972,6 +2982,7 @@ class TourController extends Controller
                         'mode' => 'payment',
                         'success_url' => $successUrl,
                         'cancel_url' => $cancelUrl,
+                        'invoice_creation' => ['enabled' => true],
                         'metadata' => $metadata,
                         'payment_intent_data' => [
                             'metadata' => $metadata,

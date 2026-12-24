@@ -55,6 +55,10 @@ class Agent extends Authenticatable
         'linked_agent_uuids',
         'tour_settings',
         'tour_appearance',
+        'is_legacy_migrated',
+        'requires_password_setup',
+        'first_login_at',
+        'legacy_id',
     ];
 
     protected $hidden = [
@@ -82,6 +86,9 @@ class Agent extends Authenticatable
         'linked_agent_uuids' => 'array',
         'tour_settings' => 'array',
         'tour_appearance' => 'array',
+        'is_legacy_migrated' => 'boolean',
+        'requires_password_setup' => 'boolean',
+        'first_login_at' => 'datetime',
     ];
 
     protected $appends = ['avatar_url', 'company_logo_url', 'company_banner_url', 'company_logos_urls', 'logo_url', 'banner_url', 'calendar_connected'];

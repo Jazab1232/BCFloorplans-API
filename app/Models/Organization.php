@@ -67,6 +67,8 @@ class Organization extends Model
         'has_stripe_secret_key',
         'has_stripe_webhook_secret',
         'byo_stripe_enabled',
+        'stripe_mode',
+        'stripe_setup_complete',
     ];
 
     public function getHasStripeSecretKeyAttribute(): bool
@@ -82,6 +84,16 @@ class Organization extends Model
     public function getByoStripeEnabledAttribute(): bool
     {
         return !empty($this->attributes['stripe_secret_key']) && !empty($this->attributes['stripe_publishable_key']);
+    }
+
+    public function getStripeModeAttribute(): string
+    {
+        return StripeResolverService::modeForOrganization($this);
+    }
+
+    public function getStripeSetupCompleteAttribute(): bool
+    {
+        return StripeResolverService::isSetupComplete($this);
     }
 
     protected static function boot(): void

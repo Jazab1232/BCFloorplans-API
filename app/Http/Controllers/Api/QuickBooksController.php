@@ -7,10 +7,13 @@ use App\Services\QuickBooksService;
 use App\Models\Order;
 use App\Models\Agent;
 use App\Models\AgentPayment;
+use App\Models\Invoice;
+use App\Models\VendorInvoice;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -479,60 +482,426 @@ class QuickBooksController extends Controller
     }
 
     /**
-     * Get unsynced payments count
+     * Resolve the active organization ID from tenant context or authenticated user.
+     */
+    private function resolveCurrentOrgId(): ?int
+    {
+        if (app()->bound('current_organization_id') && app('current_organization_id')) {
+            return (int) app('current_organization_id');
+        }
+
+        $user = Auth::user();
+        $orgId = $user ? ($user->organization_id ?? $user->organization?->id) : null;
+
+        return $orgId ? (int) $orgId : null;
+    }
+
+    /**
+     * Base query for Main / Consolidated paid agent invoices (matches QuickBooksService).
+     */
+    private function buildMainPaidInvoicesQuery(?int $orgId)
+    {
+        $query = Invoice::with(['agent', 'order.property'])
+            ->whereIn('status', ['paid', 'partially_paid'])
+            ->where('total', '>', 0)
+            ->where(function ($q) {
+                $q->whereRaw('LOWER(notes) LIKE ?', ['%consolidated%'])
+                  ->orWhereRaw('LOWER(notes) LIKE ?', ['%add-on service invoice%'])
+                  ->orWhere(function ($sub) {
+                      $sub->where('agent_type', 'primary')
+                          ->where(function ($s2) {
+                              $s2->whereNull('notes')
+                                 ->orWhereRaw('LOWER(notes) NOT LIKE ?', ['%service invoice%']);
+                          });
+                  });
+            });
+
+        if ($orgId) {
+            $query->where('organization_id', $orgId);
+        }
+
+        return $query;
+    }
+
+    /**
+     * Format an Agent Invoice record for the QuickBooks sync queue UI.
+     */
+    private function formatAgentInvoiceQueueItem(Invoice $inv): array
+    {
+        $agent = $inv->agent;
+        $agentName = $agent
+            ? (trim(($agent->first_name ?? '') . ' ' . ($agent->last_name ?? '')) ?: ($agent->email ?? 'Unknown Agent'))
+            : 'Unknown Agent';
+
+        $prop = $inv->order?->property;
+        $subtitle = $prop
+            ? implode(', ', array_filter([$prop->suite ?? null, $prop->address ?? null, $prop->city ?? null]))
+            : ($inv->order_id ? "Order #{$inv->order_id}" : '');
+
+        return [
+            'key' => "agent:{$inv->uuid}",
+            'entity_type' => 'agent_invoice',
+            'uuid' => $inv->uuid,
+            'id' => $inv->id,
+            'invoice_number' => $inv->invoice_number ?? "INV-#{$inv->id}",
+            'order_id' => $inv->order_id,
+            'recipient_name' => $agentName,
+            'subtitle' => $subtitle,
+            'amount' => (float) ($inv->paid_amount > 0 ? $inv->paid_amount : $inv->total),
+            'total' => (float) $inv->total,
+            'currency' => strtoupper($inv->currency ?? 'CAD'),
+            'status' => $inv->status,
+            'paid_at' => $inv->paid_at?->toIso8601String(),
+            'created_at' => $inv->created_at?->toIso8601String(),
+            'skipped_at' => $inv->quickbooks_sync_skipped_at?->toIso8601String(),
+        ];
+    }
+
+    /**
+     * Format a Vendor Invoice record for the QuickBooks sync queue UI.
+     */
+    private function formatVendorInvoiceQueueItem(VendorInvoice $vInv): array
+    {
+        $vendor = $vInv->vendor;
+        $vendorName = $vendor
+            ? (trim(($vendor->first_name ?? '') . ' ' . ($vendor->last_name ?? '')) ?: ($vendor->email ?? 'Unknown Vendor'))
+            : 'Unknown Vendor';
+
+        $cycleStart = $vInv->cycle_start ? $vInv->cycle_start->format('M j, Y') : null;
+        $cycleEnd = $vInv->cycle_end ? $vInv->cycle_end->format('M j, Y') : null;
+        $subtitle = ($cycleStart && $cycleEnd) ? "Cycle: {$cycleStart} – {$cycleEnd}" : 'Vendor Payout';
+
+        return [
+            'key' => "vendor:{$vInv->uuid}",
+            'entity_type' => 'vendor_invoice',
+            'uuid' => $vInv->uuid,
+            'id' => $vInv->id,
+            'invoice_number' => $vInv->invoice_number ?? "VND-#{$vInv->id}",
+            'order_id' => null,
+            'recipient_name' => $vendorName,
+            'subtitle' => $subtitle,
+            'amount' => (float) $vInv->total_amount,
+            'total' => (float) $vInv->total_amount,
+            'currency' => strtoupper($vInv->currency ?? 'CAD'),
+            'status' => $vInv->status,
+            'paid_at' => $vInv->paid_at?->toIso8601String(),
+            'created_at' => $vInv->created_at?->toIso8601String(),
+            'skipped_at' => $vInv->quickbooks_sync_skipped_at?->toIso8601String(),
+        ];
+    }
+
+    /**
+     * Get pending, skipped, and synced QuickBooks invoices for selective sync.
      */
     public function getSyncQueue(): JsonResponse
     {
         try {
-            $user = Auth::user();
-            $orgId = $user ? ($user->organization_id ?? $user->organization?->id) : null;
+            $orgId = $this->resolveCurrentOrgId();
+            $hasInvoiceSkipCol = Schema::hasColumn('invoices', 'quickbooks_sync_skipped_at');
+            $hasVendorSkipCol = Schema::hasColumn('vendor_invoices', 'quickbooks_sync_skipped_at');
+            $vendorSyncEnabled = (bool) config('quickbooks.vendor_sync_enabled', true);
 
-            $pendingQuery = AgentPayment::where('status', 'succeeded')
-                ->whereNotNull('paid_at')
-                ->whereNull('quickbooks_invoice_id');
+            $unsyncedPaymentOrderIds = AgentPayment::where('status', 'succeeded')
+                ->where('amount', '>', 0)
+                ->whereNull('quickbooks_payment_id')
+                ->whereNotNull('order_id')
+                ->when($orgId, fn ($q) => $q->whereHas('order', fn ($oq) => $oq->where('organization_id', $orgId)))
+                ->distinct()
+                ->pluck('order_id');
 
-            $syncedQuery = AgentPayment::whereNotNull('quickbooks_invoice_id');
+            $pendingAgentQuery = $this->buildMainPaidInvoicesQuery($orgId)
+                ->where(function ($q) use ($unsyncedPaymentOrderIds) {
+                    $q->whereNull('quickbooks_invoice_id');
+                    if ($unsyncedPaymentOrderIds->isNotEmpty()) {
+                        $q->orWhereIn('order_id', $unsyncedPaymentOrderIds);
+                    }
+                });
 
-            $recentQuery = AgentPayment::where('status', 'succeeded')
-                ->whereNotNull('paid_at')
-                ->whereNull('quickbooks_invoice_id');
-
-            if ($orgId) {
-                $pendingQuery->whereHas('order', fn($q) => $q->where('organization_id', $orgId));
-                $syncedQuery->whereHas('order', fn($q) => $q->where('organization_id', $orgId));
-                $recentQuery->whereHas('order', fn($q) => $q->where('organization_id', $orgId));
+            if ($hasInvoiceSkipCol) {
+                $pendingAgentQuery->whereNull('quickbooks_sync_skipped_at');
             }
 
-            $pending = $pendingQuery->count();
-            $synced = $syncedQuery->count();
-
-            $recentUnsynced = $recentQuery
-                ->with('order')
-                ->orderBy('created_at', 'desc')
-                ->limit(10)
+            $pendingAgentItems = $pendingAgentQuery
+                ->orderByDesc('paid_at')
+                ->orderByDesc('id')
+                ->limit(100)
                 ->get()
-                ->map(function($payment) {
-                    return [
-                        'payment_id' => $payment->id,
-                        'order_id' => $payment->order_id,
-                        'amount' => $payment->amount,
-                        'paid_at' => $payment->paid_at,
-                        'created_at' => $payment->created_at,
-                    ];
-                });
+                ->map(fn (Invoice $inv) => $this->formatAgentInvoiceQueueItem($inv));
+
+            $pendingVendorItems = collect();
+            if ($vendorSyncEnabled) {
+                $pendingVendorQuery = VendorInvoice::with('vendor')
+                    ->where('status', 'paid')
+                    ->where('total_amount', '>', 0)
+                    ->where(function ($q) {
+                        $q->whereNull('quickbooks_bill_id')
+                          ->orWhereNull('quickbooks_bill_payment_id');
+                    })
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId));
+
+                if ($hasVendorSkipCol) {
+                    $pendingVendorQuery->whereNull('quickbooks_sync_skipped_at');
+                }
+
+                $pendingVendorItems = $pendingVendorQuery
+                    ->orderByDesc('paid_at')
+                    ->orderByDesc('id')
+                    ->limit(100)
+                    ->get()
+                    ->map(fn (VendorInvoice $vInv) => $this->formatVendorInvoiceQueueItem($vInv));
+            }
+
+            $pendingItems = $pendingAgentItems
+                ->concat($pendingVendorItems)
+                ->sortByDesc(fn ($item) => $item['paid_at'] ?? $item['created_at'] ?? '')
+                ->values();
+
+            $skippedAgentItems = $hasInvoiceSkipCol
+                ? Invoice::with(['agent', 'order.property'])
+                    ->whereNotNull('quickbooks_sync_skipped_at')
+                    ->whereNull('quickbooks_invoice_id')
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->orderByDesc('quickbooks_sync_skipped_at')
+                    ->limit(100)
+                    ->get()
+                    ->map(fn (Invoice $inv) => $this->formatAgentInvoiceQueueItem($inv))
+                : collect();
+
+            $skippedVendorItems = ($vendorSyncEnabled && $hasVendorSkipCol)
+                ? VendorInvoice::with('vendor')
+                    ->whereNotNull('quickbooks_sync_skipped_at')
+                    ->whereNull('quickbooks_bill_id')
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->orderByDesc('quickbooks_sync_skipped_at')
+                    ->limit(100)
+                    ->get()
+                    ->map(fn (VendorInvoice $vInv) => $this->formatVendorInvoiceQueueItem($vInv))
+                : collect();
+
+            $skippedItems = $skippedAgentItems
+                ->concat($skippedVendorItems)
+                ->sortByDesc(fn ($item) => $item['skipped_at'] ?? $item['paid_at'] ?? '')
+                ->values();
+
+            $syncedAgentCount = Invoice::whereNotNull('quickbooks_invoice_id')
+                ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                ->count();
+
+            $syncedVendorCount = $vendorSyncEnabled
+                ? VendorInvoice::whereNotNull('quickbooks_bill_id')
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->count()
+                : 0;
 
             return response()->json([
                 'success' => true,
                 'data' => [
-                    'pending_syncs' => $pending,
-                    'synced_count' => $synced,
-                    'recent_unsynced' => $recentUnsynced
-                ]
+                    'pending_syncs' => $pendingItems->count(),
+                    'synced_count' => $syncedAgentCount + $syncedVendorCount,
+                    'skipped_count' => $skippedItems->count(),
+                    'pending_items' => $pendingItems,
+                    'skipped_items' => $skippedItems,
+                    'recent_unsynced' => $pendingItems->take(10)->values(),
+                ],
             ]);
         } catch (\Exception $e) {
             return response()->json([
                 'success' => false,
-                'error' => $e->getMessage()
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Dispatch QuickBooks sync only for the selected invoices (unskips if previously skipped).
+     */
+    public function syncSelected(Request $request): JsonResponse
+    {
+        $request->validate([
+            'agent_invoice_uuids' => 'nullable|array',
+            'agent_invoice_uuids.*' => 'string',
+            'vendor_invoice_uuids' => 'nullable|array',
+            'vendor_invoice_uuids.*' => 'string',
+        ]);
+
+        $agentUuids = array_values(array_filter($request->input('agent_invoice_uuids', [])));
+        $vendorUuids = array_values(array_filter($request->input('vendor_invoice_uuids', [])));
+
+        if (empty($agentUuids) && empty($vendorUuids)) {
+            return response()->json([
+                'success' => false,
+                'error' => 'Please select at least one invoice to sync.',
+                'message' => 'Please select at least one invoice to sync.',
+            ], 422);
+        }
+
+        try {
+            $orgId = $this->resolveCurrentOrgId();
+            $hasInvoiceSkipCol = Schema::hasColumn('invoices', 'quickbooks_sync_skipped_at');
+            $hasVendorSkipCol = Schema::hasColumn('vendor_invoices', 'quickbooks_sync_skipped_at');
+            $queued = 0;
+
+            if (!empty($agentUuids)) {
+                $invoices = Invoice::whereIn('uuid', $agentUuids)
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->get();
+
+                foreach ($invoices as $inv) {
+                    if ($hasInvoiceSkipCol && $inv->quickbooks_sync_skipped_at !== null) {
+                        $inv->update(['quickbooks_sync_skipped_at' => null]);
+                    }
+                    \App\Jobs\SyncInvoiceToQuickBooks::dispatch($inv->id);
+                    $queued++;
+                }
+            }
+
+            if (!empty($vendorUuids)) {
+                $vendorInvoices = VendorInvoice::whereIn('uuid', $vendorUuids)
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->get();
+
+                foreach ($vendorInvoices as $vInv) {
+                    if ($hasVendorSkipCol && $vInv->quickbooks_sync_skipped_at !== null) {
+                        $vInv->update(['quickbooks_sync_skipped_at' => null]);
+                    }
+                    \App\Jobs\SyncVendorPayoutToQuickBooks::dispatch($vInv->id);
+                    $queued++;
+                }
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => "Queued {$queued} selected invoice(s) for QuickBooks sync.",
+                'data' => ['queued' => $queued],
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Exclude/skip selected unsynced invoices from the QuickBooks sync queue without deleting orders.
+     */
+    public function skipSelected(Request $request): JsonResponse
+    {
+        $request->validate([
+            'agent_invoice_uuids' => 'nullable|array',
+            'agent_invoice_uuids.*' => 'string',
+            'vendor_invoice_uuids' => 'nullable|array',
+            'vendor_invoice_uuids.*' => 'string',
+        ]);
+
+        $agentUuids = array_values(array_filter($request->input('agent_invoice_uuids', [])));
+        $vendorUuids = array_values(array_filter($request->input('vendor_invoice_uuids', [])));
+
+        if (empty($agentUuids) && empty($vendorUuids)) {
+            return response()->json([
+                'success' => false,
+                'error' => 'Please select at least one invoice to skip.',
+                'message' => 'Please select at least one invoice to skip.',
+            ], 422);
+        }
+
+        if (!Schema::hasColumn('invoices', 'quickbooks_sync_skipped_at')) {
+            return response()->json([
+                'success' => false,
+                'error' => 'Database migration pending: please run migrations before skipping QuickBooks invoices.',
+                'message' => 'Database migration pending: please run migrations before skipping QuickBooks invoices.',
+            ], 422);
+        }
+
+        try {
+            $orgId = $this->resolveCurrentOrgId();
+            $hasVendorSkipCol = Schema::hasColumn('vendor_invoices', 'quickbooks_sync_skipped_at');
+            $skipped = 0;
+
+            if (!empty($agentUuids)) {
+                $skipped += Invoice::whereIn('uuid', $agentUuids)
+                    ->whereNull('quickbooks_invoice_id')
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->update(['quickbooks_sync_skipped_at' => now()]);
+            }
+
+            if (!empty($vendorUuids) && $hasVendorSkipCol) {
+                $skipped += VendorInvoice::whereIn('uuid', $vendorUuids)
+                    ->whereNull('quickbooks_bill_id')
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->update(['quickbooks_sync_skipped_at' => now()]);
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => "Excluded {$skipped} invoice(s) from QuickBooks sync.",
+                'data' => ['skipped' => $skipped],
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Restore previously skipped invoices back into the QuickBooks pending sync queue.
+     */
+    public function unskipSelected(Request $request): JsonResponse
+    {
+        $request->validate([
+            'agent_invoice_uuids' => 'nullable|array',
+            'agent_invoice_uuids.*' => 'string',
+            'vendor_invoice_uuids' => 'nullable|array',
+            'vendor_invoice_uuids.*' => 'string',
+        ]);
+
+        $agentUuids = array_values(array_filter($request->input('agent_invoice_uuids', [])));
+        $vendorUuids = array_values(array_filter($request->input('vendor_invoice_uuids', [])));
+
+        if (empty($agentUuids) && empty($vendorUuids)) {
+            return response()->json([
+                'success' => false,
+                'error' => 'Please select at least one invoice to restore.',
+                'message' => 'Please select at least one invoice to restore.',
+            ], 422);
+        }
+
+        if (!Schema::hasColumn('invoices', 'quickbooks_sync_skipped_at')) {
+            return response()->json([
+                'success' => false,
+                'error' => 'Database migration pending: please run migrations first.',
+                'message' => 'Database migration pending: please run migrations first.',
+            ], 422);
+        }
+
+        try {
+            $orgId = $this->resolveCurrentOrgId();
+            $hasVendorSkipCol = Schema::hasColumn('vendor_invoices', 'quickbooks_sync_skipped_at');
+            $restored = 0;
+
+            if (!empty($agentUuids)) {
+                $restored += Invoice::whereIn('uuid', $agentUuids)
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->update(['quickbooks_sync_skipped_at' => null]);
+            }
+
+            if (!empty($vendorUuids) && $hasVendorSkipCol) {
+                $restored += VendorInvoice::whereIn('uuid', $vendorUuids)
+                    ->when($orgId, fn ($q) => $q->where('organization_id', $orgId))
+                    ->update(['quickbooks_sync_skipped_at' => null]);
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => "Restored {$restored} invoice(s) to QuickBooks pending queue.",
+                'data' => ['restored' => $restored],
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error' => $e->getMessage(),
             ], 500);
         }
     }
