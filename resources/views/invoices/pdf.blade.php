@@ -639,12 +639,15 @@
                     $serviceTitle = $item->orderService?->service?->name ?? $item->description ?? 'Service Item';
                     $productOption = empty($item->is_extra) ? $item->orderService?->option : null;
                     $optionTitle = $productOption?->title;
-                    $optionQty = $productOption?->quantity;
-                    $optionSqFtRange = $productOption?->sq_ft_range;
+                    $optionQtyRaw = $productOption?->quantity;
+                    $optionQtyStr = trim((string)($optionQtyRaw ?? ''));
+                    $hasOptionQty = $optionQtyStr !== '' && (!is_numeric($optionQtyStr) || (float)$optionQtyStr > 0);
+                    $optionSqFtRangeStr = trim((string)($productOption?->sq_ft_range ?? ''));
+                    $hasMeaningfulSqFtRange = $optionSqFtRangeStr !== '' && !in_array(strtolower($optionSqFtRangeStr), ['0', 'null', 'none', 'n/a', '-'], true);
                     $optionSqFtRate = (float)($productOption?->sq_ft_rate ?? 0);
                     $svcLower = strtolower($serviceTitle);
-                    $isSqFtService = $productOption && (
-                        !empty($optionSqFtRange) ||
+                    $isSqFtService = $productOption && !$hasOptionQty && (
+                        $hasMeaningfulSqFtRange ||
                         $optionSqFtRate > 0 ||
                         str_contains($svcLower, 'floor plan') ||
                         str_contains($svcLower, 'floorplan') ||
@@ -655,13 +658,13 @@
                     if ($isSqFtService) {
                         if ($propertySqFt > 0) {
                             $optionDetailValue = number_format($propertySqFt) . ' sq ft';
-                        } elseif (!empty($optionSqFtRange) && strtolower(trim((string)$optionSqFtRange)) !== strtolower(trim((string)$optionTitle))) {
-                            $optionDetailValue = (string)$optionSqFtRange;
+                        } elseif ($hasMeaningfulSqFtRange && strtolower($optionSqFtRangeStr) !== strtolower(trim((string)$optionTitle))) {
+                            $optionDetailValue = $optionSqFtRangeStr;
                         } else {
                             $optionDetailValue = '';
                         }
                     } else {
-                        $optionDetailValue = ($optionQty !== null && $optionQty !== '') ? (string)$optionQty : '';
+                        $optionDetailValue = $hasOptionQty ? $optionQtyStr : '';
                     }
                     $qty = (float)($item->quantity ?? 1);
                     $rate = (float)($item->unit_price ?? $item->amount ?? 0);
