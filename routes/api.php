@@ -49,6 +49,7 @@ use App\Http\Controllers\Api\TaxSettingsController;
 
 use App\Http\Controllers\Api\DomainController;
 use App\Http\Controllers\Api\BrandingController;
+use App\Http\Controllers\Api\LegacyAnnouncementController;
 use App\Http\Controllers\Api\LegacyMigrationController;
 
 Route::get('domains/resolve', [DomainController::class, 'resolve']);
@@ -330,6 +331,22 @@ Route::group(["middleware" => ["auth:api", "resolve.org"]], function () {
         Route::post('runs/{uuid}/rollback', [LegacyMigrationController::class, 'executeRollback']);
         Route::get('runs/{uuid}/logs', [LegacyMigrationController::class, 'logs']);
         Route::post('verify', [LegacyMigrationController::class, 'verify']);
+
+        // Launch Announcement System (Tab 7 — domain-safe randomized waves)
+        Route::prefix('announcements')->group(function () {
+            Route::get('templates', [LegacyAnnouncementController::class, 'templates']);
+            Route::put('templates/{audience}', [LegacyAnnouncementController::class, 'saveTemplate']);
+            Route::post('preview', [LegacyAnnouncementController::class, 'preview']);
+            Route::post('send-test', [LegacyAnnouncementController::class, 'sendTest']);
+            Route::get('campaigns', [LegacyAnnouncementController::class, 'listCampaigns']);
+            Route::post('campaigns', [LegacyAnnouncementController::class, 'startCampaign']);
+            Route::post('campaigns/{uuid}/pause', [LegacyAnnouncementController::class, 'pauseCampaign']);
+            Route::post('campaigns/{uuid}/resume', [LegacyAnnouncementController::class, 'resumeCampaign']);
+            Route::post('campaigns/{uuid}/cancel', [LegacyAnnouncementController::class, 'cancelCampaign']);
+            Route::post('campaigns/{uuid}/retry-failed', [LegacyAnnouncementController::class, 'retryFailed']);
+            Route::post('campaigns/{uuid}/send-next-batch', [LegacyAnnouncementController::class, 'sendNextBatchNow']);
+            Route::get('campaigns/{uuid}/recipients', [LegacyAnnouncementController::class, 'recipients']);
+        });
     });
 
     // Role/Permission management - admin only

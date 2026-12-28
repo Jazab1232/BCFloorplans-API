@@ -817,12 +817,350 @@ class LegacyMigrationTest extends TestCase
         $this->assertEquals(2, DB::table('orders')->where('organization_id', $this->org->id)->count());
     }
 
+    public function test_order_dry_run_diagnostics_and_auto_migrate_dependencies_with_rollback(): void
+    {
+        $mapper = app(LegacyServiceMapperService::class);
+        $runner = app(LegacyMigrationRunnerService::class);
+        $rollback = app(LegacyRollbackService::class);
+
+        // Ensure clean slate: zero agents, zero vendors, zero orders migrated, services unmapped
+        $this->assertEquals(0, DB::table('agents')->where('organization_id', $this->org->id)->count());
+        $this->assertEquals(0, DB::table('vendors')->where('organization_id', $this->org->id)->count());
+        $this->assertEquals(0, DB::table('orders')->where('organization_id', $this->org->id)->count());
+
+        // 1. Dry-run Phase 3 (orders) WITHOUT migrating agents/vendors/services -> must NOT throw!
+        $dryRun = $runner->startRun($this->org->id, 'orders', 'dry_run', [
+            'launch_date' => $this->launchDate,
+            'in_flight_days' => 30,
+            'batch_size' => 50,
+        ], $this->superAdmin->id);
+        $dryRun = $runner->runToCompletion($dryRun);
+        $this->assertEquals('completed', $dryRun->status);
+        $this->assertGreaterThanOrEqual(2, $dryRun->error_count);
+
+        // Dependency summary populated on run
+        $deps = $dryRun->summary_json['dependencies'] ?? [];
+        $this->assertNotEmpty($deps['missing_agents']);
+        $this->assertNotEmpty($deps['missing_vendors']);
+        $this->assertNotEmpty($deps['unmapped_services']);
+        $this->assertEquals(1, $deps['missing_agents'][0]['legacy_id']);
+        $this->assertEquals('alice@legacy.test', $deps['missing_agents'][0]['email']);
+        $this->assertEquals(2, $deps['missing_vendors'][0]['legacy_id']);
+        $this->assertEquals('victor@legacy.test', $deps['missing_vendors'][0]['email']);
+
+        // Per-order diagnostics logged and sorted by severity via API
+        $resp = $this->actingAs($this->superAdmin, 'sanctum')
+            ->getJson("/api/admin/legacy-migration/runs/{$dryRun->uuid}/logs?entity_type=order_dry_run&sort=severity&per_page=20");
+        $resp->assertOk();
+        $rows = $resp->json('data.data');
+        $this->assertCount(2, $rows);
+        $this->assertEquals('error', $rows[0]['level']);
+        $this->assertNotEmpty($rows[0]['context_json']['missing_agent']);
+        $this->assertNotEmpty($rows[0]['context_json']['unmapped_services']);
+
+        // 2. Discover & verify services, intentionally leaving option mapping null for legacy option #1
+        $disc = $mapper->discoverAndSync($this->org->id);
+        $mapper->saveMappings($this->org->id, array_map(fn ($m) => [
+            'id' => $m['id'],
+            'mapping_action' => $m['mapping_action'],
+            'new_service_id' => $m['new_service_id'],
+            'is_verified' => true,
+            'option_mappings' => array_map(fn ($o) => [
+                'id' => $o['id'],
+                'new_product_option_id' => null,
+                'is_verified' => true,
+            ], $m['option_mappings'] ?? []),
+        ], $disc['mappings']['mappings']));
+
+        // Dry-run again -> Order #100 now flags missing agent + missing vendor + unmapped option warning
+        $dryRun2 = $runner->startRun($this->org->id, 'orders', 'dry_run', [
+            'launch_date' => $this->launchDate,
+            'in_flight_days' => 30,
+            'selection_filter' => '100',
+            'batch_size' => 50,
+        ], $this->superAdmin->id);
+        $dryRun2 = $runner->runToCompletion($dryRun2);
+        $this->assertEquals('completed', $dryRun2->status);
+        $log100 = DB::table('legacy_migration_logs')
+            ->where('run_id', $dryRun2->id)
+            ->where('entity_type', 'order_dry_run')
+            ->where('legacy_id', 100)
+            ->first();
+        $this->assertNotNull($log100);
+        $ctx100 = json_decode($log100->context_json, true);
+        $this->assertNotEmpty($ctx100['unmapped_options']);
+        $this->assertEquals('20 Photos', $ctx100['unmapped_options'][0]['option_title']);
+
+        // 3. Execute Phase 3 for Order #100 with auto_migrate_dependencies = true
+        $before = $this->snapshotCounts();
+        $execRun = $runner->startRun($this->org->id, 'orders', 'execute', [
+            'launch_date' => $this->launchDate,
+            'in_flight_days' => 30,
+            'selection_filter' => '100',
+            'auto_migrate_dependencies' => true,
+            'batch_size' => 50,
+        ], $this->superAdmin->id);
+        $execRun = $runner->runToCompletion($execRun);
+        $this->assertEquals('completed', $execRun->status);
+        $this->assertEquals(0, $execRun->error_count);
+
+        // Missing primary agent (#1), co-agent (#2), vendor (#2), and order (#100) all migrated cleanly!
+        $this->assertNotNull(DB::table('agents')->where('legacy_id', 1)->first());
+        $this->assertNotNull(DB::table('vendors')->where('legacy_id', 2)->first());
+        $orderRow = DB::table('orders')->where('organization_id', $this->org->id)->first();
+        $this->assertNotNull($orderRow);
+
+        // Unmapped pricing option title preserved in orders.notes
+        $notes = json_decode((string) $orderRow->notes, true);
+        $this->assertIsArray($notes);
+        $hasOptionNote = collect($notes)->contains(fn ($n) => ($n['name'] ?? '') === 'Legacy Pricing Option' && str_contains($n['note'] ?? '', '20 Photos'));
+        $this->assertTrue($hasOptionNote, 'Expected unmapped legacy pricing option title to be preserved in orders.notes');
+
+        // 4. 1-click Rollback cleanly reverts order AND auto-migrated agent(s) & vendor(s) with 0 residuals!
+        $rb = $rollback->rollbackRun($execRun, $this->superAdmin->id);
+        $this->assertTrue($rb['success']);
+        $this->assertEquals(0, $rb['residuals']);
+        $this->assertEquals($before, $this->snapshotCounts());
+    }
+
+    public function test_manually_created_vendor_and_agent_are_auto_linked_by_email_without_overwriting(): void
+    {
+        $mapper = app(LegacyServiceMapperService::class);
+        $runner = app(LegacyMigrationRunnerService::class);
+        $rollback = app(LegacyRollbackService::class);
+
+        $agentRoleId = DB::table('roles')->where('name', 'agent')->value('id');
+
+        // Pre-create manual Agent & Vendor accounts with DIFFERENT names and same emails (is_legacy_migrated = false)
+        $manualAgentId = DB::table('agents')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'organization_id' => $this->org->id,
+            'role_id' => $agentRoleId,
+            'first_name' => 'Custom Alice',
+            'last_name' => 'Manual',
+            'email' => 'alice@legacy.test',
+            'password' => Hash::make('ManualSecret123!'),
+            'status' => true,
+            'is_legacy_migrated' => false,
+            'requires_password_setup' => false,
+            'legacy_id' => null,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $manualVendorUuid = (string) Str::uuid();
+        $manualVendorId = DB::table('vendors')->insertGetId([
+            'uuid' => $manualVendorUuid,
+            'organization_id' => $this->org->id,
+            'first_name' => 'Custom Victor',
+            'last_name' => 'Manual',
+            'email' => 'victor@legacy.test',
+            'primary_phone' => '604-999-8888',
+            'password' => Hash::make('ManualVendor123!'),
+            'status' => true,
+            'is_legacy_migrated' => false,
+            'requires_password_setup' => false,
+            'legacy_id' => null,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Discover & verify services
+        $disc = $mapper->discoverAndSync($this->org->id);
+        $mapper->saveMappings($this->org->id, array_map(fn ($m) => [
+            'id' => $m['id'],
+            'mapping_action' => $m['mapping_action'],
+            'new_service_id' => $m['new_service_id'],
+            'is_verified' => true,
+            'option_mappings' => array_map(fn ($o) => [
+                'id' => $o['id'],
+                'new_product_option_id' => $o['new_product_option_id'],
+                'is_verified' => true,
+            ], $m['option_mappings'] ?? []),
+        ], $disc['mappings']['mappings']));
+
+        // 1. Order #100 dry-run -> 0 missing primary agents, 0 missing vendors; both reported in matched_existing_*
+        $dryRun = $runner->startRun($this->org->id, 'orders', 'dry_run', [
+            'launch_date' => $this->launchDate,
+            'in_flight_days' => 30,
+            'selection_filter' => '100',
+            'batch_size' => 50,
+        ], $this->superAdmin->id);
+        $dryRun = $runner->runToCompletion($dryRun);
+        $this->assertEquals('completed', $dryRun->status);
+        $deps = $dryRun->summary_json['dependencies'] ?? [];
+        $this->assertEmpty($deps['missing_agents']);
+        $this->assertEmpty($deps['missing_vendors']);
+        $this->assertCount(1, $deps['matched_existing_agents']);
+        $this->assertEquals($manualAgentId, $deps['matched_existing_agents'][0]['target_id']);
+        $this->assertEquals('Custom Alice Manual', $deps['matched_existing_agents'][0]['target_name']);
+        $this->assertCount(1, $deps['matched_existing_vendors']);
+        $this->assertEquals($manualVendorId, $deps['matched_existing_vendors'][0]['target_id']);
+        $this->assertEquals('Custom Victor Manual', $deps['matched_existing_vendors'][0]['target_name']);
+
+        // 2. Execute Phase 2 (Vendors) -> links legacy_id only, does NOT overwrite Custom Victor Manual or phone!
+        $beforeVendor = DB::table('vendors')->where('id', $manualVendorId)->first();
+        $rv = $runner->startRun($this->org->id, 'vendors', 'execute', [
+            'launch_date' => $this->launchDate,
+            'selection_filter' => '2',
+            'batch_size' => 50,
+        ], $this->superAdmin->id);
+        $rv = $runner->runToCompletion($rv);
+        $this->assertEquals('completed', $rv->status);
+        $afterVendor = DB::table('vendors')->where('id', $manualVendorId)->first();
+        $this->assertEquals('Custom Victor', $afterVendor->first_name);
+        $this->assertEquals('Manual', $afterVendor->last_name);
+        $this->assertEquals('604-999-8888', $afterVendor->primary_phone);
+        $this->assertEquals($beforeVendor->password, $afterVendor->password);
+        $this->assertEquals(2, $afterVendor->legacy_id);
+
+        // 3. Execute Phase 3 (Order #100) -> auto-links manual agent without overwriting Custom Alice Manual!
+        $beforeOrderCounts = $this->snapshotCounts();
+        $ro = $runner->startRun($this->org->id, 'orders', 'execute', [
+            'launch_date' => $this->launchDate,
+            'in_flight_days' => 30,
+            'selection_filter' => '100',
+            'batch_size' => 50,
+        ], $this->superAdmin->id);
+        $ro = $runner->runToCompletion($ro);
+        $this->assertEquals('completed', $ro->status);
+        $this->assertEquals(0, $ro->error_count);
+
+        $afterAgent = DB::table('agents')->where('id', $manualAgentId)->first();
+        $this->assertEquals('Custom Alice', $afterAgent->first_name);
+        $this->assertEquals('Manual', $afterAgent->last_name);
+
+        $order = DB::table('orders')->where('organization_id', $this->org->id)->first();
+        $this->assertEquals($manualAgentId, $order->agent_id);
+        $os = DB::table('order_services')->where('order_id', $order->id)->first();
+        $this->assertEquals($manualVendorUuid, $os->vendor_id);
+        $slot = DB::table('order_slots')->where('order_id', $order->id)->first();
+        $this->assertEquals($manualVendorId, $slot->vendor_id);
+
+        // 4. Rollback order run -> order & map removed, manual agent and manual vendor remain untouched!
+        $rb = $rollback->rollbackRun($ro, $this->superAdmin->id);
+        $this->assertTrue($rb['success']);
+        $this->assertEquals(0, $rb['residuals']);
+        $this->assertEquals($beforeOrderCounts, $this->snapshotCounts());
+        $this->assertNotNull(DB::table('agents')->where('id', $manualAgentId)->first());
+        $this->assertNotNull(DB::table('vendors')->where('id', $manualVendorId)->first());
+    }
+
+    public function test_order_migration_generates_consolidated_and_service_invoices_and_rolls_back_cleanly(): void
+    {
+        $mapper = app(LegacyServiceMapperService::class);
+        $runner = app(LegacyMigrationRunnerService::class);
+        $rollback = app(LegacyRollbackService::class);
+
+        // Add legacy invoice + receipt tables so Order #101 is fully PAID while Order #100 stays UNPAID
+        $s = Schema::connection('legacy_mysql');
+        if (!$s->hasTable('tour_invoices')) {
+            $s->create('tour_invoices', function (Blueprint $t) {
+                $t->id();
+                $t->unsignedBigInteger('tour_project_id');
+                $t->string('invoice_number')->nullable();
+                $t->softDeletes();
+                $t->timestamps();
+            });
+        }
+        if (!$s->hasTable('tour_invoice_receipts')) {
+            $s->create('tour_invoice_receipts', function (Blueprint $t) {
+                $t->id();
+                $t->unsignedBigInteger('tour_invoice_id');
+                $t->decimal('amount', 10, 2)->default(0);
+                $t->softDeletes();
+                $t->timestamps();
+            });
+        }
+
+        $legacyDb = DB::connection('legacy_mysql');
+        $proj101Id = $legacyDb->table('tour_projects')->insertGetId([
+            'uuid' => (string) Str::uuid(),
+            'order_id' => 101,
+            'tour_sqft' => 2200,
+            'project_status' => 'PROCESSING',
+            'tour_status' => 'ACTIVE',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $legacyInvId = $legacyDb->table('tour_invoices')->insertGetId([
+            'tour_project_id' => $proj101Id,
+            'invoice_number' => 'LEGACY-INV-101',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $legacyDb->table('tour_invoice_receipts')->insert([
+            'tour_invoice_id' => $legacyInvId,
+            'amount' => 195.00,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Discover & verify services
+        $disc = $mapper->discoverAndSync($this->org->id);
+        $mapper->saveMappings($this->org->id, array_map(fn ($m) => [
+            'id' => $m['id'],
+            'mapping_action' => $m['mapping_action'],
+            'new_service_id' => $m['new_service_id'],
+            'is_verified' => true,
+            'option_mappings' => array_map(fn ($o) => [
+                'id' => $o['id'],
+                'new_product_option_id' => $o['new_product_option_id'],
+                'is_verified' => true,
+            ], $m['option_mappings'] ?? []),
+        ], $disc['mappings']['mappings']));
+
+        $before = $this->snapshotCounts();
+
+        $run = $runner->startRun($this->org->id, 'orders', 'execute', [
+            'launch_date' => $this->launchDate,
+            'in_flight_days' => 30,
+            'auto_migrate_dependencies' => true,
+            'batch_size' => 50,
+        ], $this->superAdmin->id);
+        $run = $runner->runToCompletion($run);
+        $this->assertEquals('completed', $run->status);
+        $this->assertEquals(0, $run->error_count);
+
+        // Order #100 (UNPAID): Consolidated + Per-Service invoices created as 'issued', QB not skipped
+        $map100 = DB::table('legacy_migration_maps')->where('organization_id', $this->org->id)->where('entity_type', 'order')->where('legacy_id', 100)->first();
+        $this->assertNotNull($map100);
+        $inv100 = DB::table('invoices')->where('order_id', $map100->new_id)->orderBy('id')->get();
+        $this->assertGreaterThanOrEqual(2, $inv100->count(), 'Expected Consolidated + Per-Service invoices for Order #100');
+        foreach ($inv100 as $inv) {
+            $this->assertEquals('issued', $inv->status);
+            $this->assertEquals(0.0, (float) $inv->paid_amount);
+            $this->assertNull($inv->quickbooks_sync_skipped_at);
+        }
+
+        // Order #101 (PAID): Consolidated + Per-Service invoices marked 'paid' with paid_amount == total and QB skipped
+        $map101 = DB::table('legacy_migration_maps')->where('organization_id', $this->org->id)->where('entity_type', 'order')->where('legacy_id', 101)->first();
+        $this->assertNotNull($map101);
+        $inv101 = DB::table('invoices')->where('order_id', $map101->new_id)->orderBy('id')->get();
+        $this->assertGreaterThanOrEqual(2, $inv101->count(), 'Expected Consolidated + Per-Service invoices for Order #101');
+        foreach ($inv101 as $inv) {
+            $this->assertEquals('paid', $inv->status);
+            $this->assertEquals((float) $inv->total, (float) $inv->paid_amount);
+            $this->assertNotNull($inv->quickbooks_sync_skipped_at);
+        }
+
+        // Ensure invoice_items exist
+        $this->assertGreaterThan(0, DB::table('invoice_items')->whereIn('invoice_id', $inv100->pluck('id')->merge($inv101->pluck('id'))->all())->count());
+
+        // 1-click Rollback deletes invoices, invoice_items, orders, and auto-migrated dependencies with 0 residuals!
+        $rb = $rollback->rollbackRun($run, $this->superAdmin->id);
+        $this->assertTrue($rb['success']);
+        $this->assertEquals(0, $rb['residuals']);
+        $this->assertEquals($before, $this->snapshotCounts());
+    }
+
     protected function snapshotCounts(): array
     {
         $tables = [
             'agents', 'vendors', 'vendor_companies', 'vendor_addresses', 'vendor_settings',
             'vendor_work_hours', 'vendor_services', 'vendor_service_options', 'vendor_breaks',
             'properties', 'orders', 'order_areas', 'order_services', 'order_slots',
+            'invoices', 'invoice_items',
             'tours', 'tour_links', 'matterport_renewals', 'legacy_migration_maps',
         ];
         $counts = [];

@@ -249,7 +249,10 @@ class AgentMigrator
 
                 if ($isDryRun) {
                     $existingByEmail = DB::table('agents')->whereRaw('LOWER(email) = ?', [$attrs['email']])->first();
-                    if ($existingMap || $existingByEmail) {
+                    if (!$existingMap && $existingByEmail && !$existingByEmail->is_legacy_migrated) {
+                        $stats['skipped']++;
+                        $this->ledger->log($run, 'info', "[DRY RUN] Agent #{$legacyAgent->id} ({$attrs['email']}): matches manually-created agent #{$existingByEmail->id}; will link without overwriting profile.", 'agent', (int) $legacyAgent->id, $legacyAgent->uuid ?? null, (int) $existingByEmail->id);
+                    } elseif ($existingMap || $existingByEmail) {
                         $stats['updated']++;
                     } else {
                         $stats['created']++;
@@ -269,6 +272,25 @@ class AgentMigrator
                     }
                     if (!$target) {
                         $target = DB::table('agents')->whereRaw('LOWER(email) = ?', [$attrs['email']])->first();
+                    }
+
+                    if ($target && !$existingMap && !$target->is_legacy_migrated) {
+                        // Preserve manually-created agent profiles untouched; link by legacy_id + map only
+                        if ($target->legacy_id === null) {
+                            $this->ledger->updateRow($run, 'agents', (int) $target->id, ['legacy_id' => (int) $legacyAgent->id], 'agent', (int) $legacyAgent->id);
+                        }
+                        $this->ledger->recordMap($run, $orgId, 'agent', (int) $legacyAgent->id, $legacyAgent->uuid ?? null, (int) $target->id, (string) $target->uuid, $payloadHash);
+                        $this->ledger->log(
+                            $run,
+                            'info',
+                            "Linked legacy agent #{$legacyAgent->id} to existing manually-created agent #{$target->id} ({$attrs['email']}) without overwriting profile.",
+                            'agent',
+                            (int) $legacyAgent->id,
+                            $legacyAgent->uuid ?? null,
+                            (int) $target->id
+                        );
+                        $stats['skipped']++;
+                        return;
                     }
 
                     if ($target) {

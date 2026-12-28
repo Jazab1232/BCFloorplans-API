@@ -43,6 +43,32 @@ class LegacyLedgerService
         return $newId;
     }
 
+    /**
+     * Record a row that was inserted by an Eloquent model/service (e.g. Invoice::generateForOrder)
+     * so 1-click LIFO rollback deletes it cleanly without leaving residuals.
+     */
+    public function recordExternalInsert(
+        LegacyMigrationRun $run,
+        string $table,
+        int $recordId,
+        ?string $recordUuid = null,
+        ?string $entityType = null,
+        ?int $legacyId = null
+    ): void {
+        DB::table('legacy_migration_run_items')->insert([
+            'run_id' => $run->id,
+            'table_name' => $table,
+            'record_id' => $recordId,
+            'record_uuid' => $recordUuid,
+            'action' => 'inserted',
+            'before_snapshot' => null,
+            'legacy_entity_type' => $entityType,
+            'legacy_id' => $legacyId,
+            'rolled_back_at' => null,
+            'created_at' => now(),
+        ]);
+    }
+
     public function recordStorageUpload(
         LegacyMigrationRun $run,
         string $disk,
@@ -218,6 +244,18 @@ class LegacyLedgerService
             return false;
         }
         return preg_match('/^\$2[ayb]\$\d{2}\$.{53}$/', $hash) === 1;
+    }
+
+    /**
+     * Check if a table exists on the target connection (cached per request).
+     */
+    public static function targetHasTable(string $table): bool
+    {
+        static $cache = [];
+        if (!array_key_exists($table, $cache)) {
+            $cache[$table] = Schema::hasTable($table);
+        }
+        return $cache[$table];
     }
 
     /**

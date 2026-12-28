@@ -226,7 +226,7 @@ class BrandingMigrator
         ?object $branding,
         ?string $legacyApiBaseUrl = null
     ): array {
-        $baseUrl = rtrim((string) ($legacyApiBaseUrl ?: env('LEGACY_API_BASE_URL', '')), '/');
+        $baseUrl = preg_replace('#/api/?$#i', '', rtrim((string) ($legacyApiBaseUrl ?: env('LEGACY_API_BASE_URL', '')), '/'));
         $assets = [];
 
         // avatar (legacy agent avatar, falling back to tour_brandings.contact_image_name)
@@ -289,7 +289,7 @@ class BrandingMigrator
      */
     public function inspectVendorAssets(object $legacyVendor, ?string $legacyApiBaseUrl = null): array
     {
-        $baseUrl = rtrim((string) ($legacyApiBaseUrl ?: env('LEGACY_API_BASE_URL', '')), '/');
+        $baseUrl = preg_replace('#/api/?$#i', '', rtrim((string) ($legacyApiBaseUrl ?: env('LEGACY_API_BASE_URL', '')), '/'));
         $assets = [];
 
         $avatarFile = trim((string) ($legacyVendor->avatar_file ?? ''));

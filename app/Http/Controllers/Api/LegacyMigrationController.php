@@ -202,6 +202,7 @@ class LegacyMigrationController extends Controller
             'overwrite_existing' => 'nullable|boolean',
             'max_records' => 'nullable|integer|min:1|max:5000',
             'selection_filter' => 'nullable|string|max:2000',
+            'auto_migrate_dependencies' => 'nullable|boolean',
         ]);
 
         try {
@@ -219,6 +220,7 @@ class LegacyMigrationController extends Controller
                     'overwrite_existing' => $validated['overwrite_existing'] ?? false,
                     'max_records' => $validated['max_records'] ?? null,
                     'selection_filter' => $validated['selection_filter'] ?? '',
+                    'auto_migrate_dependencies' => (bool) ($validated['auto_migrate_dependencies'] ?? false),
                 ],
                 $request->user()?->id
             );
@@ -319,7 +321,15 @@ class LegacyMigrationController extends Controller
             return $resp;
         }
 
-        $query = LegacyMigrationLog::where('run_id', $run->id)->orderByDesc('id');
+        $query = LegacyMigrationLog::where('run_id', $run->id);
+
+        if ($request->query('sort') === 'severity') {
+            $query->orderByRaw("CASE WHEN level = 'error' THEN 0 WHEN level = 'warning' THEN 1 ELSE 2 END ASC")
+                ->orderBy('legacy_id', 'asc')
+                ->orderBy('id', 'asc');
+        } else {
+            $query->orderByDesc('id');
+        }
 
         if ($level = $request->query('level')) {
             if (in_array($level, ['info', 'warning', 'error'], true)) {

@@ -410,8 +410,15 @@ class VendorMigrator
                 }
 
                 if ($isDryRun) {
-                    $exists = $existingMap || DB::table('vendors')->whereRaw('LOWER(email) = ?', [$vAttrs['email']])->exists();
-                    $exists ? $stats['updated']++ : $stats['created']++;
+                    $existingByEmail = DB::table('vendors')->whereRaw('LOWER(email) = ?', [$vAttrs['email']])->first();
+                    if (!$existingMap && $existingByEmail && !$existingByEmail->is_legacy_migrated) {
+                        $stats['skipped']++;
+                        $this->ledger->log($run, 'info', "[DRY RUN] Vendor #{$v->id} ({$vAttrs['email']}): matches manually-created vendor #{$existingByEmail->id}; will link without overwriting profile.", 'vendor', (int) $v->id, $v->uuid ?? null, (int) $existingByEmail->id);
+                    } elseif ($existingMap || $existingByEmail) {
+                        $stats['updated']++;
+                    } else {
+                        $stats['created']++;
+                    }
                     $stats['warnings'] += count($warnings);
                     continue;
                 }
@@ -421,6 +428,25 @@ class VendorMigrator
                     $target = $existingMap ? DB::table('vendors')->where('id', $existingMap->new_id)->first() : null;
                     if (!$target) {
                         $target = DB::table('vendors')->whereRaw('LOWER(email) = ?', [$vAttrs['email']])->first();
+                    }
+
+                    if ($target && !$existingMap && !$target->is_legacy_migrated) {
+                        // Preserve manually-created vendor profiles (name, work hours, settings, payouts, password) untouched
+                        if ($target->legacy_id === null) {
+                            $this->ledger->updateRow($run, 'vendors', (int) $target->id, ['legacy_id' => (int) $v->id], 'vendor', (int) $v->id);
+                        }
+                        $this->ledger->recordMap($run, $orgId, 'vendor', (int) $v->id, $v->uuid ?? null, (int) $target->id, (string) $target->uuid, $payloadHash);
+                        $this->ledger->log(
+                            $run,
+                            'info',
+                            "Linked legacy vendor #{$v->id} to existing manually-created vendor #{$target->id} ({$vAttrs['email']}) without overwriting profile.",
+                            'vendor',
+                            (int) $v->id,
+                            $v->uuid ?? null,
+                            (int) $target->id
+                        );
+                        $stats['skipped']++;
+                        return;
                     }
 
                     if ($target) {

@@ -2,9 +2,11 @@
 
 namespace App\Services\LegacyMigration\Migrators;
 
+use App\Models\Invoice;
 use App\Models\LegacyMigration\LegacyMigrationRun;
 use App\Models\LegacyMigration\LegacyOptionMapping;
 use App\Models\LegacyMigration\LegacyServiceMapping;
+use App\Models\Order;
 use App\Services\LegacyMigration\LegacyConnectionService;
 use App\Services\LegacyMigration\LegacyLedgerService;
 use Carbon\Carbon;
@@ -103,6 +105,491 @@ class OrderMigrator
     }
 
     /**
+     * Analyze missing agent, vendor, and service-mapping dependencies for a set of legacy orders.
+     */
+    public function analyzeOrderDependencies(int $orgId, array $orderIds): array
+    {
+        $orderIds = array_values(array_unique(array_filter(array_map('intval', $orderIds))));
+        if (empty($orderIds)) {
+            return [
+                'missing_agents' => [],
+                'missing_vendors' => [],
+                'matched_existing_agents' => [],
+                'matched_existing_vendors' => [],
+                'unmapped_services' => [],
+            ];
+        }
+
+        $conn = $this->legacy->connection();
+        $orders = $conn->table('orders')->whereIn('id', $orderIds)->get(['id', 'agent_id']);
+
+        // 1. Collect primary agent IDs and co-agent IDs (via tour_projects.co_agent_id)
+        $agentIds = [];
+        foreach ($orders as $o) {
+            if (!empty($o->agent_id)) {
+                $agentIds[(int) $o->agent_id] = true;
+            }
+        }
+
+        if ($this->legacy->hasTable('tour_projects') && $this->legacy->hasColumn('tour_projects', 'co_agent_id')) {
+            $rawCoAgentIds = $conn->table('tour_projects')
+                ->whereIn('order_id', $orderIds)
+                ->whereNull('deleted_at')
+                ->whereNotNull('co_agent_id')
+                ->pluck('co_agent_id')
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            if (!empty($rawCoAgentIds)) {
+                $coMap = $this->resolveLegacyUserIdsToAgentIds($rawCoAgentIds);
+                foreach ($coMap as $resolvedAgentId) {
+                    if ($resolvedAgentId > 0) {
+                        $agentIds[$resolvedAgentId] = true;
+                    }
+                }
+            }
+        }
+
+        $allAgentIds = array_keys($agentIds);
+        $migratedAgentIds = !empty($allAgentIds)
+            ? DB::table('legacy_migration_maps')
+                ->where('organization_id', $orgId)
+                ->where('entity_type', 'agent')
+                ->whereIn('legacy_id', $allAgentIds)
+                ->pluck('legacy_id')
+                ->map(fn ($id) => (int) $id)
+                ->all()
+            : [];
+        $missingAgentIds = array_values(array_diff($allAgentIds, $migratedAgentIds));
+        sort($missingAgentIds);
+
+        $agentLookup = $this->loadLegacyPersonLookup('agents', 'Agent', $missingAgentIds);
+        $matchedAgentsByEmail = $this->findExistingTargetPeopleByEmail($orgId, 'agents', $agentLookup);
+        $missingAgents = [];
+        $matchedExistingAgents = [];
+        foreach ($missingAgentIds as $aid) {
+            $info = $agentLookup[$aid] ?? ['legacy_id' => $aid, 'name' => "Agent #{$aid}", 'email' => null];
+            if (isset($matchedAgentsByEmail[$aid])) {
+                $existing = $matchedAgentsByEmail[$aid];
+                $matchedExistingAgents[] = [
+                    'legacy_id' => $aid,
+                    'legacy_name' => $info['name'],
+                    'target_id' => $existing['id'],
+                    'target_name' => $existing['name'],
+                    'email' => $existing['email'],
+                ];
+            } else {
+                $missingAgents[] = $info;
+            }
+        }
+
+        // 2. Schedules, service mappings, and non-default vendor dependencies
+        $schedules = $conn->table('order_schedules')
+            ->whereIn('order_id', $orderIds)
+            ->whereNull('deleted_at')
+            ->get(['id', 'order_id', 'service_id', 'vendor_id']);
+
+        $serviceMappings = LegacyServiceMapping::where('organization_id', $orgId)
+            ->get()
+            ->keyBy('legacy_service_id');
+
+        $pseudoServiceIds = [];
+        $distinctServiceIds = [];
+        foreach ($schedules as $s) {
+            $sid = (int) $s->service_id;
+            if ($sid <= 0) {
+                continue;
+            }
+            $distinctServiceIds[$sid] = true;
+            $m = $serviceMappings->get($sid);
+            if ($m && in_array($m->mapping_action, ['vendor_break', 'ignore'], true)) {
+                $pseudoServiceIds[$sid] = true;
+            }
+        }
+
+        $serviceNameLookup = $this->loadLegacyServiceNames(array_keys($distinctServiceIds));
+        $unmappedServices = [];
+        foreach (array_keys($distinctServiceIds) as $sid) {
+            $m = $serviceMappings->get($sid);
+            $reason = null;
+            if (!$m) {
+                $reason = 'No mapping configured';
+            } elseif (!$m->is_verified) {
+                $reason = 'Mapping not verified';
+            } elseif ($m->mapping_action === 'map_to_service' && empty($m->new_service_id)) {
+                $reason = 'No target service selected';
+            }
+            if ($reason !== null) {
+                $unmappedServices[] = [
+                    'legacy_service_id' => $sid,
+                    'name' => $serviceNameLookup[$sid] ?? "Service #{$sid}",
+                    'reason' => $reason,
+                ];
+            }
+        }
+        usort($unmappedServices, fn ($a, $b) => $a['legacy_service_id'] <=> $b['legacy_service_id']);
+
+        // Default placeholder vendors are excluded
+        $defaultVendorIds = $this->legacy->hasColumn('vendors', 'is_default')
+            ? $conn->table('vendors')->where('is_default', 1)->pluck('id')->map(fn ($id) => (int) $id)->all()
+            : [];
+        $defaultVendorSet = array_flip($defaultVendorIds);
+
+        $vendorIds = [];
+        foreach ($schedules as $s) {
+            $sid = (int) $s->service_id;
+            $vid = (int) ($s->vendor_id ?? 0);
+            if ($vid <= 0 || isset($pseudoServiceIds[$sid]) || isset($defaultVendorSet[$vid])) {
+                continue;
+            }
+            $vendorIds[$vid] = true;
+        }
+
+        $allVendorIds = array_keys($vendorIds);
+        $migratedVendorIds = !empty($allVendorIds)
+            ? DB::table('legacy_migration_maps')
+                ->where('organization_id', $orgId)
+                ->where('entity_type', 'vendor')
+                ->whereIn('legacy_id', $allVendorIds)
+                ->pluck('legacy_id')
+                ->map(fn ($id) => (int) $id)
+                ->all()
+            : [];
+        $missingVendorIds = array_values(array_diff($allVendorIds, $migratedVendorIds));
+        sort($missingVendorIds);
+
+        $vendorLookup = $this->loadLegacyPersonLookup('vendors', 'Vendor', $missingVendorIds);
+        $matchedVendorsByEmail = $this->findExistingTargetPeopleByEmail($orgId, 'vendors', $vendorLookup);
+        $missingVendors = [];
+        $matchedExistingVendors = [];
+        $trulyMissingVendorEmails = [];
+        foreach ($missingVendorIds as $vid) {
+            $info = $vendorLookup[$vid] ?? ['legacy_id' => $vid, 'name' => "Vendor #{$vid}", 'email' => null];
+            if (isset($matchedVendorsByEmail[$vid])) {
+                $existing = $matchedVendorsByEmail[$vid];
+                $matchedExistingVendors[] = [
+                    'legacy_id' => $vid,
+                    'legacy_name' => $info['name'],
+                    'target_id' => $existing['id'],
+                    'target_name' => $existing['name'],
+                    'email' => $existing['email'],
+                ];
+            } else {
+                $missingVendors[] = $info;
+                if (!empty($info['email'])) {
+                    $trulyMissingVendorEmails[] = strtolower(trim((string) $info['email']));
+                }
+            }
+        }
+
+        // Annotate truly missing vendors if their email already exists under another portal role (agent/admin)
+        if (!empty($trulyMissingVendorEmails)) {
+            $otherRoles = $this->findOtherRoleEmails($orgId, $trulyMissingVendorEmails);
+            foreach ($missingVendors as &$mv) {
+                $em = strtolower(trim((string) ($mv['email'] ?? '')));
+                if ($em !== '' && !empty($otherRoles[$em])) {
+                    $mv['other_roles'] = $otherRoles[$em];
+                }
+            }
+            unset($mv);
+        }
+
+        return [
+            'missing_agents' => $missingAgents,
+            'missing_vendors' => $missingVendors,
+            'matched_existing_agents' => $matchedExistingAgents,
+            'matched_existing_vendors' => $matchedExistingVendors,
+            'unmapped_services' => $unmappedServices,
+        ];
+    }
+
+    /**
+     * Match unmapped legacy agents/vendors against existing target accounts by LOWER(email)
+     * so manually created accounts are linked non-destructively without overwriting profiles.
+     */
+    protected function findExistingTargetPeopleByEmail(int $orgId, string $table, array $legacyPersonLookup): array
+    {
+        if (empty($legacyPersonLookup)) {
+            return [];
+        }
+
+        $emails = [];
+        foreach ($legacyPersonLookup as $info) {
+            $email = strtolower(trim((string) ($info['email'] ?? '')));
+            if ($email !== '') {
+                $emails[$email] = true;
+            }
+        }
+        if (empty($emails)) {
+            return [];
+        }
+
+        $rows = DB::table($table)
+            ->where('organization_id', $orgId)
+            ->whereIn(DB::raw('LOWER(email)'), array_keys($emails))
+            ->get(['id', 'uuid', 'first_name', 'last_name', 'email']);
+
+        $byEmail = [];
+        foreach ($rows as $row) {
+            $em = strtolower(trim((string) ($row->email ?? '')));
+            if ($em === '' || isset($byEmail[$em])) {
+                continue;
+            }
+            $name = trim(((string) ($row->first_name ?? '')) . ' ' . ((string) ($row->last_name ?? '')));
+            $byEmail[$em] = [
+                'id' => (int) $row->id,
+                'uuid' => (string) ($row->uuid ?? ''),
+                'name' => $name !== '' ? $name : $em,
+                'email' => $em,
+            ];
+        }
+
+        $matched = [];
+        foreach ($legacyPersonLookup as $legacyId => $info) {
+            $email = strtolower(trim((string) ($info['email'] ?? '')));
+            if ($email !== '' && isset($byEmail[$email])) {
+                $matched[(int) $legacyId] = $byEmail[$email];
+            }
+        }
+
+        return $matched;
+    }
+
+    /**
+     * Check whether emails exist in target agents/users tables (for cross-role informational warnings).
+     */
+    protected function findOtherRoleEmails(int $orgId, array $emails): array
+    {
+        $emails = array_values(array_unique(array_filter(array_map(fn ($e) => strtolower(trim((string) $e)), $emails))));
+        if (empty($emails)) {
+            return [];
+        }
+
+        $result = [];
+        $agentEmails = DB::table('agents')
+            ->where('organization_id', $orgId)
+            ->whereIn(DB::raw('LOWER(email)'), $emails)
+            ->pluck('email')
+            ->all();
+        foreach ($agentEmails as $em) {
+            $k = strtolower(trim((string) $em));
+            $result[$k][] = 'agent';
+        }
+
+        $adminEmails = DB::table('users')
+            ->whereIn(DB::raw('LOWER(email)'), $emails)
+            ->where(fn ($q) => $q->where('organization_id', $orgId)->orWhereNull('organization_id'))
+            ->pluck('email')
+            ->all();
+        foreach ($adminEmails as $em) {
+            $k = strtolower(trim((string) $em));
+            $result[$k][] = 'admin';
+        }
+
+        return $result;
+    }
+
+    /**
+     * Resolve a single legacy agent/vendor to an existing target record by email,
+     * recording a non-destructive legacy_migration_maps link without overwriting profile fields.
+     */
+    protected function tryAutoLinkPersonByEmail(
+        LegacyMigrationRun $run,
+        int $orgId,
+        string $entityType,
+        string $table,
+        string $profileKeyword,
+        int $legacyId
+    ): ?object {
+        if ($legacyId <= 0) {
+            return null;
+        }
+
+        $lookup = $this->loadLegacyPersonLookup($table, $profileKeyword, [$legacyId]);
+        $info = $lookup[$legacyId] ?? null;
+        $email = strtolower(trim((string) ($info['email'] ?? '')));
+        if ($email === '') {
+            return null;
+        }
+
+        $existing = DB::table($table)
+            ->where('organization_id', $orgId)
+            ->whereRaw('LOWER(email) = ?', [$email])
+            ->first(['id', 'uuid', 'first_name', 'last_name', 'email']);
+
+        if (!$existing) {
+            return null;
+        }
+
+        $legacyUuid = null;
+        if ($this->legacy->hasTable($table) && $this->legacy->hasColumn($table, 'uuid')) {
+            $legacyUuid = $this->legacy->connection()->table($table)->where('id', $legacyId)->value('uuid');
+        }
+
+        $hash = LegacyLedgerService::hashPayload(['auto_linked_by_email', $entityType, $email, (int) $existing->id]);
+        $this->ledger->recordMap(
+            $run,
+            $orgId,
+            $entityType,
+            $legacyId,
+            $legacyUuid ? (string) $legacyUuid : null,
+            (int) $existing->id,
+            (string) $existing->uuid,
+            $hash
+        );
+
+        $targetName = trim(((string) ($existing->first_name ?? '')) . ' ' . ((string) ($existing->last_name ?? ''))) ?: $email;
+        $this->ledger->log(
+            $run,
+            'info',
+            "Linked legacy {$entityType} #{$legacyId} to existing {$entityType} #{$existing->id} ({$targetName} <{$email}>) by email without overwriting profile.",
+            $entityType,
+            $legacyId,
+            $legacyUuid ? (string) $legacyUuid : null,
+            (int) $existing->id
+        );
+
+        return (object) [
+            'new_id' => (int) $existing->id,
+            'new_uuid' => (string) $existing->uuid,
+        ];
+    }
+
+    /**
+     * Resolve legacy tour_projects.co_agent_id (users.id or direct agents.id) to legacy agents.id.
+     */
+    protected function resolveLegacyUserIdsToAgentIds(array $rawIds): array
+    {
+        $rawIds = array_values(array_unique(array_filter(array_map('intval', $rawIds))));
+        if (empty($rawIds)) {
+            return [];
+        }
+
+        $conn = $this->legacy->connection();
+        $resolved = [];
+        $users = $conn->table('users')
+            ->whereIn('id', $rawIds)
+            ->get(['id', 'profile_type', 'profile_id'])
+            ->keyBy('id');
+
+        $fallbackIds = [];
+        foreach ($rawIds as $rid) {
+            $u = $users->get($rid);
+            if ($u && !empty($u->profile_id)) {
+                $profileType = (string) ($u->profile_type ?? '');
+                if ($profileType === '' || str_contains($profileType, 'Agent')) {
+                    $resolved[$rid] = (int) $u->profile_id;
+                    continue;
+                }
+            }
+            $fallbackIds[] = $rid;
+        }
+
+        if (!empty($fallbackIds) && $this->legacy->hasTable('agents')) {
+            $directAgents = $conn->table('agents')
+                ->whereIn('id', $fallbackIds)
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+            foreach ($directAgents as $aid) {
+                $resolved[$aid] = $aid;
+            }
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * Batch-load legacy agent or vendor display info (id, name, email) for diagnostics.
+     */
+    protected function loadLegacyPersonLookup(string $table, string $profileKeyword, array $ids): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+        if (empty($ids) || !$this->legacy->hasTable($table)) {
+            return [];
+        }
+
+        $conn = $this->legacy->connection();
+        $select = ['id'];
+        foreach (['first_name', 'last_name', 'email'] as $col) {
+            if ($this->legacy->hasColumn($table, $col)) {
+                $select[] = $col;
+            }
+        }
+        $rows = $conn->table($table)->whereIn('id', $ids)->get($select);
+
+        $userEmails = [];
+        if ($this->legacy->hasTable('users') && $this->legacy->hasColumn('users', 'profile_id')) {
+            $uq = $conn->table('users')
+                ->whereIn('profile_id', $ids)
+                ->where('profile_type', 'like', "%{$profileKeyword}%");
+            if ($this->legacy->hasColumn('users', 'deleted_at')) {
+                $uq->whereNull('deleted_at');
+            }
+            $userEmails = $uq->pluck('email', 'profile_id')->all();
+        }
+
+        $lookup = [];
+        foreach ($rows as $row) {
+            $id = (int) $row->id;
+            $name = trim(((string) ($row->first_name ?? '')) . ' ' . ((string) ($row->last_name ?? '')));
+            $email = trim((string) (($userEmails[$id] ?? '') ?: ($row->email ?? '')));
+            $lookup[$id] = [
+                'legacy_id' => $id,
+                'name' => $name !== '' ? $name : "{$profileKeyword} #{$id}",
+                'email' => $email !== '' ? strtolower($email) : null,
+            ];
+        }
+
+        return $lookup;
+    }
+
+    protected function loadLegacyServiceNames(array $serviceIds): array
+    {
+        $serviceIds = array_values(array_unique(array_filter(array_map('intval', $serviceIds))));
+        if (empty($serviceIds) || !$this->legacy->hasTable('services')) {
+            return [];
+        }
+        $nameCol = $this->legacy->hasColumn('services', 'service_name') ? 'service_name' : 'name';
+        return $this->legacy->connection()
+            ->table('services')
+            ->whereIn('id', $serviceIds)
+            ->pluck($nameCol, 'id')
+            ->map(fn ($n) => (string) $n)
+            ->all();
+    }
+
+    protected function loadLegacyOptionInfo(array $optionIds): array
+    {
+        $optionIds = array_values(array_unique(array_filter(array_map('intval', $optionIds))));
+        if (empty($optionIds) || !$this->legacy->hasTable('service_options')) {
+            return [];
+        }
+        $select = ['id', 'service_id'];
+        if ($this->legacy->hasColumn('service_options', 'title')) {
+            $select[] = 'title';
+        }
+        if ($this->legacy->hasColumn('service_options', 'price')) {
+            $select[] = 'price';
+        }
+        $rows = $this->legacy->connection()
+            ->table('service_options')
+            ->whereIn('id', $optionIds)
+            ->get($select);
+
+        $map = [];
+        foreach ($rows as $row) {
+            $map[(int) $row->id] = [
+                'title' => trim((string) ($row->title ?? "Option #{$row->id}")),
+                'price' => isset($row->price) ? (float) $row->price : null,
+            ];
+        }
+        return $map;
+    }
+
+    /**
      * Pure transformation function shared by Preview UI and real execution.
      */
     public function transformOrder(
@@ -190,6 +677,9 @@ class OrderMigrator
             ];
         }
 
+        $legacyServiceNames = $extraContext['service_names'] ?? [];
+        $legacyOptionInfo = $extraContext['option_info'] ?? [];
+
         // Map schedules -> order_services & order_slots
         $mappedServices = [];
         $hasFutureSlot = false;
@@ -201,6 +691,22 @@ class OrderMigrator
                 continue;
             }
             $optMap = !empty($s->service_option_id) ? $optionMappings->get((int) $s->service_option_id) : null;
+            $newOptionId = $optMap?->new_product_option_id ? (int) $optMap->new_product_option_id : null;
+            $scheduleAmount = round((float) ($s->price ?? 0) + (float) ($s->setup_fee ?? 0), 2);
+
+            if (!empty($s->service_option_id) && $newOptionId === null) {
+                $svcName = $legacyServiceNames[(int) $s->service_id] ?? ($m->legacy_service_name ?? "Service #{$s->service_id}");
+                $optMeta = $legacyOptionInfo[(int) $s->service_option_id] ?? null;
+                $optTitle = $optMeta['title'] ?? ($optMap?->legacy_option_title ?? "Option #{$s->service_option_id}");
+                $formattedAmt = number_format($scheduleAmount, 2, '.', '');
+                $notes[] = [
+                    'name' => 'Legacy Pricing Option',
+                    'note' => "{$svcName}: {$optTitle} (\${$formattedAmt})",
+                    'date' => (string) ($legacyOrder->created_at ?? now()->toDateString()),
+                    'internal' => false,
+                ];
+            }
+
             $start = Carbon::parse($s->start);
             $end = Carbon::parse($s->end);
             if ($start->gte($launch)) {
@@ -216,8 +722,8 @@ class OrderMigrator
                 'legacy_schedule_uuid' => $s->uuid ?? null,
                 'legacy_vendor_id' => $isPlaceholderVendor ? null : (int) $s->vendor_id,
                 'new_service_id' => (int) $m->new_service_id,
-                'new_option_id' => $optMap?->new_product_option_id ? (int) $optMap->new_product_option_id : null,
-                'amount' => round((float) ($s->price ?? 0) + (float) ($s->setup_fee ?? 0), 2),
+                'new_option_id' => $newOptionId,
+                'amount' => $scheduleAmount,
                 'date' => $start->toDateString(),
                 'start_time' => $start->format('H:i:s'),
                 'end_time' => $end->format('H:i:s'),
@@ -364,8 +870,83 @@ class OrderMigrator
             ?? DB::table('users')->where('organization_id', $orgId)->value('id')
             ?? DB::table('users')->value('id');
 
-        $allScheduleIds = $schedulesByOrder->flatten(1)->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $allSchedules = $schedulesByOrder->flatten(1);
+        $allScheduleIds = $allSchedules->pluck('id')->map(fn ($id) => (int) $id)->all();
         $commentsBySchedule = $this->fetchScheduleCommentsForOrders($allScheduleIds);
+
+        $chunkServiceIds = $allSchedules->pluck('service_id')->map(fn ($id) => (int) $id)->filter()->unique()->values()->all();
+        $chunkOptionIds = $allSchedules->pluck('service_option_id')->map(fn ($id) => (int) $id)->filter()->unique()->values()->all();
+        $serviceNameLookup = $this->loadLegacyServiceNames($chunkServiceIds);
+        $optionInfoLookup = $this->loadLegacyOptionInfo($chunkOptionIds);
+
+        // Pre-load chunk lookups for fast per-order dry-run diagnostics
+        $defaultVendorSet = array_flip($defaultVendorIds);
+        $dryAgentLookup = [];
+        $dryVendorLookup = [];
+        $dryMigratedAgents = [];
+        $dryMigratedVendors = [];
+        $dryExistingAgentsByEmail = [];
+        $dryExistingVendorsByEmail = [];
+        $dryCoAgentByOrder = [];
+
+        if ($isDryRun) {
+            $chunkAgentIds = $orders->pluck('agent_id')->map(fn ($id) => (int) $id)->filter()->unique()->values()->all();
+            $rawCoIds = $projectsByOrder->pluck('co_agent_id')->map(fn ($id) => (int) $id)->filter()->unique()->values()->all();
+            $coResolved = $this->resolveLegacyUserIdsToAgentIds($rawCoIds);
+            foreach ($projectsByOrder as $oid => $proj) {
+                if (!empty($proj->co_agent_id) && isset($coResolved[(int) $proj->co_agent_id])) {
+                    $dryCoAgentByOrder[(int) $oid] = $coResolved[(int) $proj->co_agent_id];
+                    $chunkAgentIds[] = $coResolved[(int) $proj->co_agent_id];
+                }
+            }
+            $chunkAgentIds = array_values(array_unique(array_filter($chunkAgentIds)));
+            $dryAgentLookup = $this->loadLegacyPersonLookup('agents', 'Agent', $chunkAgentIds);
+            $dryMigratedAgents = !empty($chunkAgentIds)
+                ? array_flip(DB::table('legacy_migration_maps')
+                    ->where('organization_id', $orgId)
+                    ->where('entity_type', 'agent')
+                    ->whereIn('legacy_id', $chunkAgentIds)
+                    ->pluck('legacy_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all())
+                : [];
+            $unmappedChunkAgentLookup = array_filter(
+                $dryAgentLookup,
+                fn ($id) => !isset($dryMigratedAgents[$id]),
+                ARRAY_FILTER_USE_KEY
+            );
+            $dryExistingAgentsByEmail = $this->findExistingTargetPeopleByEmail($orgId, 'agents', $unmappedChunkAgentLookup);
+
+            $chunkVendorIds = [];
+            foreach ($allSchedules as $s) {
+                $sid = (int) $s->service_id;
+                $m = $serviceMappings->get($sid);
+                if ($m && in_array($m->mapping_action, ['vendor_break', 'ignore'], true)) {
+                    continue;
+                }
+                $vid = (int) ($s->vendor_id ?? 0);
+                if ($vid > 0 && !isset($defaultVendorSet[$vid])) {
+                    $chunkVendorIds[$vid] = true;
+                }
+            }
+            $chunkVendorIds = array_keys($chunkVendorIds);
+            $dryVendorLookup = $this->loadLegacyPersonLookup('vendors', 'Vendor', $chunkVendorIds);
+            $dryMigratedVendors = !empty($chunkVendorIds)
+                ? array_flip(DB::table('legacy_migration_maps')
+                    ->where('organization_id', $orgId)
+                    ->where('entity_type', 'vendor')
+                    ->whereIn('legacy_id', $chunkVendorIds)
+                    ->pluck('legacy_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all())
+                : [];
+            $unmappedChunkVendorLookup = array_filter(
+                $dryVendorLookup,
+                fn ($id) => !isset($dryMigratedVendors[$id]),
+                ARRAY_FILTER_USE_KEY
+            );
+            $dryExistingVendorsByEmail = $this->findExistingTargetPeopleByEmail($orgId, 'vendors', $unmappedChunkVendorLookup);
+        }
 
         foreach ($orders as $legacyOrder) {
             $stats['processed']++;
@@ -383,9 +964,168 @@ class OrderMigrator
             $extraContext = [
                 'co_agent' => $coAgent,
                 'schedule_comments' => $orderComments,
+                'service_names' => $serviceNameLookup,
+                'option_info' => $optionInfoLookup,
             ];
 
             try {
+                $existingMap = $this->ledger->findMap($orgId, 'order', (int) $legacyOrder->id);
+
+                if ($isDryRun) {
+                    $address = trim((string) ($legacyOrder->property_address ?: $legacyOrder->property_address_1 ?: 'Unknown Address'));
+                    $amount = round((float) ($legacyOrder->net_amount ?? $legacyOrder->total_amount ?? 0), 2);
+                    $issues = [];
+                    $matchedExisting = [];
+
+                    // Primary agent check (Blocker = Error unless auto-linked by email)
+                    $missingAgent = null;
+                    $primaryAgentId = (int) ($legacyOrder->agent_id ?? 0);
+                    if ($primaryAgentId <= 0 || !isset($dryMigratedAgents[$primaryAgentId])) {
+                        if (isset($dryExistingAgentsByEmail[$primaryAgentId])) {
+                            $ex = $dryExistingAgentsByEmail[$primaryAgentId];
+                            $matchedExisting["agent:{$primaryAgentId}"] = "Agent #{$primaryAgentId} → Existing Agent #{$ex['id']} ({$ex['name']} <{$ex['email']}>)";
+                        } else {
+                            $missingAgent = $dryAgentLookup[$primaryAgentId] ?? [
+                                'legacy_id' => $primaryAgentId,
+                                'name' => $primaryAgentId > 0 ? "Agent #{$primaryAgentId}" : 'Missing Agent ID',
+                                'email' => null,
+                            ];
+                            $emailTxt = $missingAgent['email'] ? " <{$missingAgent['email']}>" : '';
+                            $issues[] = "Missing Agent #{$missingAgent['legacy_id']} ({$missingAgent['name']}{$emailTxt})";
+                        }
+                    }
+
+                    // Co-agent check (Non-blocking = Warning unless auto-linked by email)
+                    $missingCoAgent = null;
+                    $coAgentLegacyId = $dryCoAgentByOrder[(int) $legacyOrder->id] ?? null;
+                    if ($coAgentLegacyId && !isset($dryMigratedAgents[$coAgentLegacyId])) {
+                        if (isset($dryExistingAgentsByEmail[$coAgentLegacyId])) {
+                            $ex = $dryExistingAgentsByEmail[$coAgentLegacyId];
+                            $matchedExisting["co_agent:{$coAgentLegacyId}"] = "Co-Agent #{$coAgentLegacyId} → Existing Agent #{$ex['id']} ({$ex['name']} <{$ex['email']}>)";
+                        } else {
+                            $missingCoAgent = $dryAgentLookup[$coAgentLegacyId] ?? [
+                                'legacy_id' => $coAgentLegacyId,
+                                'name' => "Agent #{$coAgentLegacyId}",
+                                'email' => null,
+                            ];
+                            $emailTxt = $missingCoAgent['email'] ? " <{$missingCoAgent['email']}>" : '';
+                            $issues[] = "Missing Co-Agent #{$missingCoAgent['legacy_id']} ({$missingCoAgent['name']}{$emailTxt})";
+                        }
+                    }
+
+                    // Schedule checks: unmapped services (Error), missing vendors (Warning), unmapped options (Warning)
+                    $unmappedServicesMap = [];
+                    $missingVendorsMap = [];
+                    $unmappedOptions = [];
+                    $nonPseudoCount = 0;
+
+                    foreach ($schedules as $s) {
+                        $sid = (int) $s->service_id;
+                        $m = $serviceMappings->get($sid);
+                        if ($m && in_array($m->mapping_action, ['vendor_break', 'ignore'], true)) {
+                            continue;
+                        }
+                        $nonPseudoCount++;
+                        $svcName = $serviceNameLookup[$sid] ?? ($m?->legacy_service_name ?? "Service #{$sid}");
+
+                        if (!$m || !$m->is_verified || ($m->mapping_action === 'map_to_service' && empty($m->new_service_id))) {
+                            if (!isset($unmappedServicesMap[$sid])) {
+                                $reason = !$m ? 'unmapped' : (!$m->is_verified ? 'unverified' : 'no target service');
+                                $unmappedServicesMap[$sid] = [
+                                    'legacy_service_id' => $sid,
+                                    'name' => $svcName,
+                                    'reason' => $reason,
+                                ];
+                                $issues[] = "Unmapped Service #{$sid} ({$svcName} — {$reason})";
+                            }
+                        } else {
+                            // Mapped service — check pricing option mapping
+                            if (!empty($s->service_option_id)) {
+                                $optId = (int) $s->service_option_id;
+                                $optMap = $optionMappings->get($optId);
+                                if (!$optMap || empty($optMap->new_product_option_id)) {
+                                    $optMeta = $optionInfoLookup[$optId] ?? null;
+                                    $optTitle = $optMeta['title'] ?? ($optMap?->legacy_option_title ?? "Option #{$optId}");
+                                    $optAmt = round((float) ($s->price ?? 0) + (float) ($s->setup_fee ?? 0), 2);
+                                    $unmappedOptions[] = [
+                                        'legacy_service_id' => $sid,
+                                        'service_name' => $svcName,
+                                        'legacy_option_id' => $optId,
+                                        'option_title' => $optTitle,
+                                        'amount' => $optAmt,
+                                    ];
+                                    $issues[] = "Unmapped Pricing Option: {$svcName} — {$optTitle} (\$" . number_format($optAmt, 2, '.', '') . ')';
+                                }
+                            }
+                        }
+
+                        $vid = (int) ($s->vendor_id ?? 0);
+                        if ($vid > 0 && !isset($defaultVendorSet[$vid]) && !isset($dryMigratedVendors[$vid])) {
+                            if (isset($dryExistingVendorsByEmail[$vid])) {
+                                $ex = $dryExistingVendorsByEmail[$vid];
+                                $matchedExisting["vendor:{$vid}"] = "Vendor #{$vid} → Existing Vendor #{$ex['id']} ({$ex['name']} <{$ex['email']}>)";
+                            } elseif (!isset($missingVendorsMap[$vid])) {
+                                $vInfo = $dryVendorLookup[$vid] ?? [
+                                    'legacy_id' => $vid,
+                                    'name' => "Vendor #{$vid}",
+                                    'email' => null,
+                                ];
+                                $missingVendorsMap[$vid] = $vInfo;
+                                $emailTxt = $vInfo['email'] ? " <{$vInfo['email']}>" : '';
+                                $issues[] = "Missing Vendor #{$vid} ({$vInfo['name']}{$emailTxt})";
+                            }
+                        }
+                    }
+
+                    $unmappedServices = array_values($unmappedServicesMap);
+                    $missingVendors = array_values($missingVendorsMap);
+
+                    if ($missingAgent !== null || !empty($unmappedServices)) {
+                        $diagStatus = 'error';
+                        $level = 'error';
+                        $stats['errors']++;
+                    } elseif (!empty($missingVendors) || $missingCoAgent !== null || !empty($unmappedOptions)) {
+                        $diagStatus = 'warning';
+                        $level = 'warning';
+                        $stats['warnings']++;
+                        $existingMap ? $stats['updated']++ : $stats['created']++;
+                    } else {
+                        $diagStatus = 'ready';
+                        $level = 'info';
+                        $existingMap ? $stats['updated']++ : $stats['created']++;
+                    }
+
+                    $summaryMsg = empty($issues)
+                        ? "Order #{$legacyOrder->id} ({$address}) — Ready to migrate" . ($existingMap ? ' (update)' : '')
+                        : "Order #{$legacyOrder->id} ({$address}) — " . implode('; ', $issues);
+
+                    $this->ledger->log(
+                        $run,
+                        $level,
+                        $summaryMsg,
+                        'order_dry_run',
+                        (int) $legacyOrder->id,
+                        $legacyOrder->uuid ?? null,
+                        $existingMap ? (int) $existingMap->new_id : null,
+                        [
+                            'order_id' => (int) $legacyOrder->id,
+                            'property_address' => $address,
+                            'amount' => $amount,
+                            'schedule_count' => $nonPseudoCount,
+                            'already_migrated' => (bool) $existingMap,
+                            'status' => $diagStatus,
+                            'missing_agent' => $missingAgent,
+                            'missing_co_agent' => $missingCoAgent,
+                            'missing_vendors' => $missingVendors,
+                            'unmapped_services' => $unmappedServices,
+                            'unmapped_options' => $unmappedOptions,
+                            'matched_existing' => array_values($matchedExisting),
+                            'issues' => $issues,
+                        ]
+                    );
+                    continue;
+                }
+
                 $t = $this->transformOrder(
                     $legacyOrder,
                     $schedules,
@@ -406,18 +1146,15 @@ class OrderMigrator
                 }
 
                 $payloadHash = LegacyLedgerService::hashPayload([$legacyOrder, $schedules->toArray(), $paymentSummary, $tourLinks, $extraContext]);
-                $existingMap = $this->ledger->findMap($orgId, 'order', (int) $legacyOrder->id);
                 if ($existingMap && $existingMap->payload_hash === $payloadHash) {
                     $stats['skipped']++;
                     continue;
                 }
 
-                if ($isDryRun) {
-                    $existingMap ? $stats['updated']++ : $stats['created']++;
-                    continue;
-                }
-
                 $agentMap = $this->ledger->findMap($orgId, 'agent', (int) $legacyOrder->agent_id);
+                if (!$agentMap) {
+                    $agentMap = $this->tryAutoLinkPersonByEmail($run, $orgId, 'agent', 'agents', 'Agent', (int) $legacyOrder->agent_id);
+                }
                 if (!$agentMap) {
                     $stats['errors']++;
                     $this->ledger->log($run, 'error', "Order #{$legacyOrder->id} skipped: legacy agent #{$legacyOrder->agent_id} not migrated yet. Run Phase 1 (Agents) first.", 'order', (int) $legacyOrder->id, $legacyOrder->uuid ?? null);
@@ -507,9 +1244,14 @@ class OrderMigrator
 
                     // 4. Order Services (vendor_id = UUID!) & Order Slots (vendor_id = INT!)
                     foreach ($t['services'] as $svcItem) {
-                        $vendorMap = $svcItem['legacy_vendor_id']
-                            ? $this->ledger->findMap($orgId, 'vendor', (int) $svcItem['legacy_vendor_id'])
-                            : null;
+                        $vendorMap = null;
+                        if ($svcItem['legacy_vendor_id']) {
+                            $lvId = (int) $svcItem['legacy_vendor_id'];
+                            $vendorMap = $this->ledger->findMap($orgId, 'vendor', $lvId);
+                            if (!$vendorMap) {
+                                $vendorMap = $this->tryAutoLinkPersonByEmail($run, $orgId, 'vendor', 'vendors', 'Vendor', $lvId);
+                            }
+                        }
 
                         $vendorUuid = $vendorMap ? (string) $vendorMap->new_uuid : null; // UUID for order_services
                         $vendorIntId = $vendorMap ? (int) $vendorMap->new_id : null;    // Integer ID for order_slots
@@ -657,6 +1399,11 @@ class OrderMigrator
                             }
                         }
                     }
+
+                    // 6. Generate Consolidated & Per-Service Invoices (zero emails / Stripe / QuickBooks calls)
+                    if (!empty($t['services'])) {
+                        $this->generateAndTrackOrderInvoices($run, $orgId, $orderId, (int) $legacyOrder->id, $orderAttrs, $now);
+                    }
                 });
             } catch (Throwable $e) {
                 $stats['errors']++;
@@ -669,6 +1416,118 @@ class OrderMigrator
             'stats' => $stats,
             'next_offset' => $offset + count($sliceIds),
         ];
+    }
+
+    /**
+     * Generate the platform's standard Consolidated + Per-Service invoices (and co-agent splits if configured)
+     * for a newly migrated order, carry over legacy payment status, skip QuickBooks sync on already-paid
+     * legacy invoices, and register every created invoice & invoice_item in the rollback ledger.
+     */
+    protected function generateAndTrackOrderInvoices(
+        LegacyMigrationRun $run,
+        int $orgId,
+        int $orderId,
+        int $legacyOrderId,
+        array $orderAttrs,
+        $now
+    ): void {
+        if (!LegacyLedgerService::targetHasTable('invoices') || !LegacyLedgerService::targetHasTable('invoice_items')) {
+            return;
+        }
+
+        // Idempotent guard: never duplicate invoices on re-runs or order updates
+        if (DB::table('invoices')->where('order_id', $orderId)->exists()) {
+            return;
+        }
+
+        $orderModel = Order::withoutGlobalScopes()
+            ->with(['services.service', 'services.option', 'agent', 'property', 'areas'])
+            ->find($orderId);
+
+        if (!$orderModel || $orderModel->services->isEmpty()) {
+            return;
+        }
+
+        $hadPrevOrg = app()->bound('current_organization_id');
+        $prevOrgId = $hadPrevOrg ? app('current_organization_id') : null;
+        app()->instance('current_organization_id', $orgId);
+
+        try {
+            Invoice::generateForOrder($orderModel);
+        } finally {
+            if ($hadPrevOrg) {
+                app()->instance('current_organization_id', $prevOrgId);
+            } else {
+                app()->forgetInstance('current_organization_id');
+            }
+        }
+
+        $createdInvoices = DB::table('invoices')
+            ->where('order_id', $orderId)
+            ->orderBy('id')
+            ->get();
+
+        if ($createdInvoices->isEmpty()) {
+            return;
+        }
+
+        $paymentStatus = strtoupper((string) ($orderAttrs['payment_status'] ?? 'UNPAID'));
+        $orderPaidAmount = (float) ($orderAttrs['paid_amount'] ?? 0);
+        $orderTotalAmount = (float) ($orderAttrs['amount'] ?? 0);
+        $hasQbSkipCol = LegacyLedgerService::targetHasColumn('invoices', 'quickbooks_sync_skipped_at');
+
+        // Register parent invoices FIRST so LIFO rollback deletes child invoice_items before invoices
+        $invoiceIds = [];
+        foreach ($createdInvoices as $inv) {
+            $invoiceIds[] = (int) $inv->id;
+            $invTotal = (float) ($inv->total ?? 0);
+
+            if ($paymentStatus === 'PAID') {
+                $paidUpdate = [
+                    'status' => 'paid',
+                    'paid_amount' => $invTotal,
+                    'paid_at' => $now,
+                    'updated_at' => $now,
+                ];
+                if ($hasQbSkipCol) {
+                    $paidUpdate['quickbooks_sync_skipped_at'] = $now;
+                }
+                DB::table('invoices')->where('id', $inv->id)->update($paidUpdate);
+            } elseif ($paymentStatus === 'PARTIAL' && $orderPaidAmount > 0 && $orderTotalAmount > 0 && $invTotal > 0) {
+                $ratio = min(1.0, $orderPaidAmount / $orderTotalAmount);
+                DB::table('invoices')->where('id', $inv->id)->update([
+                    'status' => 'partially_paid',
+                    'paid_amount' => round($invTotal * $ratio, 2),
+                    'updated_at' => $now,
+                ]);
+            }
+
+            $this->ledger->recordExternalInsert(
+                $run,
+                'invoices',
+                (int) $inv->id,
+                isset($inv->uuid) ? (string) $inv->uuid : null,
+                'invoice',
+                $legacyOrderId
+            );
+        }
+
+        // Register child invoice_items AFTER parent invoices for strict LIFO deletion on rollback
+        $createdItems = DB::table('invoice_items')
+            ->whereIn('invoice_id', $invoiceIds)
+            ->orderBy('id')
+            ->get();
+
+        foreach ($createdItems as $item) {
+            $this->ledger->recordExternalInsert(
+                $run,
+                'invoice_items',
+                (int) $item->id,
+                isset($item->uuid) ? (string) $item->uuid : null,
+                'invoice_item',
+                $legacyOrderId
+            );
+        }
     }
 
     public function resolveProjectCoAgent(?object $project, int $orgId): ?array

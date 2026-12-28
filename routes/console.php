@@ -23,3 +23,8 @@ Illuminate\Support\Facades\Schedule::command('matterport:check-expirations')
     ->withoutOverlapping()
     ->appendOutputTo(storage_path('logs/matterport_expirations.log'));
 
+// Legacy Migration Launch Announcements (randomized domain-safe waves)
+Illuminate\Support\Facades\Schedule::command('announcements:process-campaigns')
+    ->everyMinute()
+    ->withoutOverlapping();
+
