@@ -30,8 +30,10 @@ class AgentPaymentController extends Controller
             'order_id' => 'required|exists:orders,id',
             'description' => 'nullable|string',
             'service_id' => 'nullable|exists:order_services,uuid',
+            'service_uuids' => 'nullable|array',
+            'service_uuids.*' => 'string|exists:order_services,uuid',
             'invoice_uuid' => 'nullable|exists:invoices,uuid',
-            'payment_type' => 'nullable|string|in:full,service',
+            'payment_type' => 'nullable|string|in:full,service,ready_services',
             'payment_mode' => 'nullable|string|in:on_behalf,self', // Split invoice: on_behalf = co-agent money, self = agent money
             'payer_uuid' => 'nullable|string', // The agent or admin actually making the payment
             'url' => 'nullable|string'
@@ -50,11 +52,14 @@ class AgentPaymentController extends Controller
         $amount = number_format((float)$request->amount, 2, '.', '');
         $currency = $request->currency ?? 'usd';
         $serviceId = $request->service_id;
+        $requestedServiceUuids = array_values(array_unique(array_filter($request->input('service_uuids', []))));
         $invoiceUuid = $request->invoice_uuid;
         $paymentType = $request->payment_type ?? 'full';
         $paymentMode = $request->payment_mode; // null for non-split, 'on_behalf' or 'self' for split
         $payerUuid = $request->payer_uuid; // Who is actually paying
         $url = $request->url;
+        $batchOrderServiceIds = [];
+        $remainingBalance = null;
 
         // If an invoice is associated, ensure we never charge more than the remaining unpaid balance
         if ($invoiceUuid) {
@@ -194,6 +199,57 @@ class AgentPaymentController extends Controller
 
             if ($paymentType === 'service' && $serviceId) {
                 $targetOrderServices = $order->services->where('uuid', $serviceId);
+            } elseif ($paymentType === 'ready_services') {
+                $candidateServices = !empty($invoiceOrderServiceIds)
+                    ? $order->services->whereIn('id', $invoiceOrderServiceIds)
+                    : $order->services;
+
+                if (!empty($requestedServiceUuids)) {
+                    $candidateServices = $candidateServices->whereIn('uuid', $requestedServiceUuids);
+                }
+
+                $isSplitInvoice = isset($invoiceRecord) && $invoiceRecord && (
+                    (bool) $order->split_invoice
+                    || !empty($invoiceRecord->split_details['splits'])
+                    || in_array($invoiceRecord->agent_type, ['co-agent', 'co_agent'], true)
+                );
+
+                $alreadyPaidIdsForAgent = [];
+                if ($isSplitInvoice && isset($invoiceRecord) && $invoiceRecord->agent_id) {
+                    $alreadyPaidIdsForAgent = \App\Models\InvoiceItem::where('is_extra', false)
+                        ->whereNotNull('order_service_id')
+                        ->whereHas('invoice', function ($q) use ($invoiceRecord) {
+                            $q->where('order_id', $invoiceRecord->order_id)
+                                ->where('agent_id', $invoiceRecord->agent_id)
+                                ->where('status', 'paid');
+                        })
+                        ->pluck('order_service_id')
+                        ->map(fn ($id) => (int) $id)
+                        ->all();
+                }
+
+                $targetOrderServices = $candidateServices->filter(function ($os) use ($isSplitInvoice, $alreadyPaidIdsForAgent) {
+                    $status = strtolower((string) ($os->status ?? ''));
+                    if (in_array($status, ['cancelled', 'canceled'], true)) {
+                        return false;
+                    }
+                    $payStatus = strtoupper((string) ($os->payment_status ?? ''));
+                    if ($payStatus === 'REFUNDED') {
+                        return false;
+                    }
+                    if ($isSplitInvoice) {
+                        return !in_array((int) $os->id, $alreadyPaidIdsForAgent, true);
+                    }
+                    return $payStatus !== 'PAID';
+                });
+
+                if ($targetOrderServices->isEmpty()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'No ready unpaid services are available to pay right now.',
+                        'code' => 'NO_READY_SERVICES',
+                    ], 422);
+                }
             } elseif (!empty($invoiceOrderServiceIds)) {
                 $targetOrderServices = $order->services->whereIn('id', $invoiceOrderServiceIds);
             } else {
@@ -205,7 +261,14 @@ class AgentPaymentController extends Controller
                 });
             }
 
+            $order->loadMissing('services.service');
             foreach ($targetOrderServices as $os) {
+                // Sheet / print services (flyer, tabloid, design_and_print) can be paid before media is uploaded or a sheet is created
+                $svcType = strtolower((string) ($os->service?->type ?? ''));
+                if (in_array($svcType, ['flyer', 'tabloid', 'design_and_print'], true)) {
+                    continue;
+                }
+
                 $serviceFilesExist = $tour
                     ? \App\Models\TourFile::where('tour_id', $tour->id)
                         ->where('service_id', $os->service_id)
@@ -245,6 +308,203 @@ class AgentPaymentController extends Controller
             }
         }
 
+        // Batch payment for ready/completed services against the main invoice:
+        // compute the exact server-side total (items + taxes + any per-service discounts)
+        // and store compact numeric order_service IDs in Stripe metadata.
+        $checkoutDescription = $request->description ?? 'Agent Payment';
+        if ($paymentType === 'ready_services') {
+            if (!isset($invoiceRecord) || !$invoiceRecord) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'An invoice is required to pay ready services together.',
+                    'code' => 'INVOICE_REQUIRED',
+                ], 422);
+            }
+
+            $invoiceOrderServiceIds = $invoiceRecord->items
+                ->pluck('order_service_id')
+                ->filter()
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            $isSplitBatchInvoice = (bool) $order->split_invoice
+                || !empty($invoiceRecord->split_details['splits'])
+                || in_array($invoiceRecord->agent_type, ['co-agent', 'co_agent'], true);
+
+            $alreadyPaidIdsForBatchAgent = [];
+            if ($isSplitBatchInvoice && $invoiceRecord->agent_id) {
+                $alreadyPaidIdsForBatchAgent = \App\Models\InvoiceItem::where('is_extra', false)
+                    ->whereNotNull('order_service_id')
+                    ->whereHas('invoice', function ($q) use ($invoiceRecord) {
+                        $q->where('order_id', $invoiceRecord->order_id)
+                            ->where('agent_id', $invoiceRecord->agent_id)
+                            ->where('status', 'paid');
+                    })
+                    ->pluck('order_service_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all();
+            }
+
+            $unpaidInvoiceServices = $order->services
+                ->when(!empty($invoiceOrderServiceIds), fn ($c) => $c->whereIn('id', $invoiceOrderServiceIds))
+                ->filter(function ($os) use ($isSplitBatchInvoice, $alreadyPaidIdsForBatchAgent) {
+                    $status = strtolower((string) ($os->status ?? ''));
+                    if (in_array($status, ['cancelled', 'canceled'], true)) {
+                        return false;
+                    }
+                    $payStatus = strtoupper((string) ($os->payment_status ?? ''));
+                    if ($payStatus === 'REFUNDED') {
+                        return false;
+                    }
+                    if ($isSplitBatchInvoice) {
+                        return !in_array((int) $os->id, $alreadyPaidIdsForBatchAgent, true);
+                    }
+                    return $payStatus !== 'PAID';
+                });
+
+            $batchOrderServices = !empty($requestedServiceUuids)
+                ? $unpaidInvoiceServices->whereIn('uuid', $requestedServiceUuids)
+                : $unpaidInvoiceServices;
+
+            if ($batchOrderServices->isEmpty()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'No ready unpaid services are available to pay right now.',
+                    'code' => 'NO_READY_SERVICES',
+                ], 422);
+            }
+
+            $batchOrderServiceIds = $batchOrderServices->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
+            $allUnpaidServiceIds = $unpaidInvoiceServices->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
+            $coversAllRemaining = empty(array_diff($allUnpaidServiceIds, $batchOrderServiceIds));
+
+            if ($coversAllRemaining && $remainingBalance !== null) {
+                $batchTotal = (float) $remainingBalance;
+            } else {
+                // First, prefer the paying agent's individual service invoices for these services.
+                // Each individual service invoice already includes that service's winning discount
+                // (coupon, package, or agent discount) and exact GST/PST/HST taxes so the batch
+                // payment always matches the sum of individual invoices to the penny.
+                $individualInvoices = \App\Models\Invoice::withoutGlobalScopes()
+                    ->where('order_id', $order->id)
+                    ->where('id', '!=', $invoiceRecord->id)
+                    ->whereNotIn('status', ['void', 'refunded', 'paid'])
+                    ->when($invoiceRecord->agent_id, fn ($q) => $q->where('agent_id', $invoiceRecord->agent_id))
+                    ->where(function ($q) {
+                        $q->whereNull('notes')
+                          ->orWhere(function ($nq) {
+                              $nq->where('notes', 'not ilike', 'consolidated%')
+                                 ->where('notes', 'not ilike', 'add-on service invoice%')
+                                 ->where('notes', 'not ilike', '%main invoice%')
+                                 ->where('notes', 'not ilike', 'upgrade for%');
+                          });
+                    })
+                    ->whereHas('items', function ($q) use ($batchOrderServiceIds) {
+                        $q->whereIn('order_service_id', $batchOrderServiceIds)
+                          ->where('is_extra', false);
+                    })
+                    ->with('items')
+                    ->get()
+                    ->filter(function ($inv) use ($batchOrderServiceIds) {
+                        if ($inv->isAppointmentFee()) {
+                            return false;
+                        }
+                        $distinctSvcIds = $inv->items
+                            ->where('is_extra', false)
+                            ->pluck('order_service_id')
+                            ->filter()
+                            ->map(fn ($id) => (int) $id)
+                            ->unique()
+                            ->values()
+                            ->all();
+                        return count($distinctSvcIds) === 1 && in_array($distinctSvcIds[0], $batchOrderServiceIds, true);
+                    });
+
+                $coveredByIndividual = $individualInvoices
+                    ->flatMap(fn ($inv) => $inv->items->where('is_extra', false)->pluck('order_service_id'))
+                    ->filter()
+                    ->map(fn ($id) => (int) $id)
+                    ->unique()
+                    ->values()
+                    ->all();
+
+                if (!empty($batchOrderServiceIds) && empty(array_diff($batchOrderServiceIds, $coveredByIndividual))) {
+                    $batchTotal = round($individualInvoices->sum(function ($inv) {
+                        $invTotal = (float) $inv->total;
+                        $invPaid = (float) $inv->paid_amount;
+                        $invRefunded = (float) ($inv->refunded_amount ?? 0);
+                        $netPaid = max(0.0, $invPaid - $invRefunded);
+                        return max(0.0, round($invTotal - $netPaid, 2));
+                    }), 2);
+                } else {
+                    // Fallback: calculate from main invoice line items and proportionally allocate
+                    // any global discount lines (where order_service_id is null and amount < 0).
+                    $province = $order->property?->province ?? $invoiceRecord->agent?->headquarter_province ?? 'BC';
+                    $batchSubtotal = 0.0;
+                    $batchTax = 0.0;
+                    $totalPositiveServiceSubtotal = 0.0;
+                    $totalGlobalDiscount = 0.0;
+
+                    foreach ($invoiceRecord->items as $item) {
+                        $itemAmount = (float) $item->amount;
+                        if ($itemAmount > 0 && $item->order_service_id) {
+                            $totalPositiveServiceSubtotal += $itemAmount;
+                        } elseif ($itemAmount < 0 && !$item->order_service_id) {
+                            $totalGlobalDiscount += $itemAmount; // negative
+                        }
+
+                        if (!$item->order_service_id || !in_array((int) $item->order_service_id, $batchOrderServiceIds, true)) {
+                            continue;
+                        }
+                        $batchSubtotal += $itemAmount;
+
+                        $itemTax = (float) ($item->tax_amount ?? 0);
+                        if ($itemTax == 0.0 && $itemAmount != 0.0) {
+                            $taxCalc = \App\Http\Controllers\Api\InvoiceController::calculateLineItemTax(
+                                $province,
+                                $itemAmount,
+                                $item->gst_enabled ?? true,
+                                $item->pst_enabled ?? false
+                            );
+                            $itemTax = (float) $taxCalc['total_tax_amount'];
+                        }
+                        $batchTax += $itemTax;
+                    }
+
+                    if ($totalPositiveServiceSubtotal > 0 && $totalGlobalDiscount < 0 && $batchSubtotal > 0) {
+                        $discountRatio = $batchSubtotal / $totalPositiveServiceSubtotal;
+                        $allocatedDiscount = round($totalGlobalDiscount * $discountRatio, 2);
+                        $taxScale = ($batchSubtotal + $allocatedDiscount) / $batchSubtotal;
+                        $batchSubtotal = round($batchSubtotal + $allocatedDiscount, 2);
+                        $batchTax = round($batchTax * $taxScale, 2);
+                    }
+
+                    $batchTotal = round($batchSubtotal + $batchTax, 2);
+                }
+
+                if ($remainingBalance !== null && $batchTotal > (float) $remainingBalance) {
+                    $batchTotal = (float) $remainingBalance;
+                }
+            }
+
+            if ($batchTotal < 0.5) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Calculated payment amount for the selected ready services is below the minimum charge.',
+                    'code' => 'INVALID_BATCH_AMOUNT',
+                ], 422);
+            }
+
+            $amount = number_format($batchTotal, 2, '.', '');
+            if (!$request->filled('description')) {
+                $count = count($batchOrderServiceIds);
+                $invNum = $invoiceRecord->invoice_number ?: $invoiceRecord->id;
+                $checkoutDescription = "Payment for {$count} ready service" . ($count === 1 ? '' : 's') . " (Invoice #{$invNum})";
+            }
+        }
+
         $organization = $order ? Organization::find($order->organization_id) : null;
         if (!StripeResolverService::isUsingOwnStripe($organization)) {
             return (new OrganizationStripeNotConfiguredException())->render($request);
@@ -281,6 +541,8 @@ class AgentPaymentController extends Controller
 
             if ($paymentType === 'service' && $serviceId) {
                 $metadata['service_id'] = $serviceId;
+            } elseif ($paymentType === 'ready_services' && !empty($batchOrderServiceIds)) {
+                $metadata['service_ids'] = implode(',', $batchOrderServiceIds);
             }
 
 
@@ -306,7 +568,7 @@ class AgentPaymentController extends Controller
                     'price_data' => [
                         'currency' => $currency,
                         'product_data' => [
-                            'name' => $request->description ?? 'Agent Payment',
+                            'name' => $checkoutDescription,
                         ],
                         'unit_amount' => intval(round((float)$amount * 100)),
                     ],
@@ -408,7 +670,7 @@ class AgentPaymentController extends Controller
     //                         : now(),
     //                     'status' => $session->payment_status === 'paid' ? 'succeeded' : 'processing',
     //                     'payment_method' => $session->payment_method_types[0] ?? 'card',
-    //                     'payment_type' => ($metadata['payment_type'] ?? 'full') === 'service' ? 'partial' : 'full',
+    //                     'payment_type' => in_array(($metadata['payment_type'] ?? 'full'), ['service', 'ready_services'], true) ? 'partial' : 'full',
     //                     'stripe_payment_intent_id' => $session->payment_intent,
     //                     'stripe_customer_id' => $session->customer,
     //                     'meta' => [
@@ -651,7 +913,7 @@ class AgentPaymentController extends Controller
                     : now(),
                 'status' => $session->payment_status === 'paid' ? 'succeeded' : 'processing',
                 'payment_method' => $session->payment_method_types[0] ?? 'card',
-                'payment_type' => ($metadata['payment_type'] ?? 'full') === 'service' ? 'partial' : 'full',
+                'payment_type' => in_array(($metadata['payment_type'] ?? 'full'), ['service', 'ready_services'], true) ? 'partial' : 'full',
                 'payment_mode' => $paymentMode,
                 'stripe_payment_intent_id' => $session->payment_intent,
                 'stripe_customer_id' => $session->customer,

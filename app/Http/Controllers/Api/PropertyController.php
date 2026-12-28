@@ -97,17 +97,35 @@ class PropertyController extends Controller
 
             // Filters & Search
             if ($request->filled('search')) {
-                $search = trim($request->input('search'));
-                $properties->where(function ($q) use ($search) {
-                    $q->where('address', 'like', "%{$search}%")
-                      ->orWhere('city', 'like', "%{$search}%")
-                      ->orWhere('suite', 'like', "%{$search}%")
-                      ->orWhere('mls_number', 'like', "%{$search}%")
-                      ->orWhereHas('orders', function ($oq) use ($search) {
-                          $oq->where('id', 'like', "%{$search}%")
-                             ->orWhere('uuid', 'like', "%{$search}%");
-                      });
-                });
+                $rawSearch = trim((string) $request->input('search'));
+                $terms = preg_split('/[\s,]+/', mb_strtolower($rawSearch), -1, PREG_SPLIT_NO_EMPTY);
+                $driver = $properties->getConnection()->getDriverName();
+                $idCastType = in_array($driver, ['mysql', 'mariadb'], true) ? 'CHAR' : 'TEXT';
+
+                if (!empty($terms)) {
+                    $properties->where(function ($outerQuery) use ($terms, $idCastType) {
+                        foreach ($terms as $term) {
+                            $escaped = addcslashes($term, '%_\\');
+                            $pattern = "%{$escaped}%";
+                            $orderIdTerm = ltrim($term, '#');
+                            $orderIdPattern = $orderIdTerm !== '' ? '%' . addcslashes($orderIdTerm, '%_\\') . '%' : $pattern;
+
+                            $outerQuery->where(function ($q) use ($pattern, $orderIdPattern, $idCastType) {
+                                $q->whereRaw('LOWER(address) LIKE ?', [$pattern])
+                                  ->orWhereRaw('LOWER(city) LIKE ?', [$pattern])
+                                  ->orWhereRaw('LOWER(suite) LIKE ?', [$pattern])
+                                  ->orWhereRaw('LOWER(province) LIKE ?', [$pattern])
+                                  ->orWhereRaw('LOWER(postal_code) LIKE ?', [$pattern])
+                                  ->orWhereRaw('LOWER(country) LIKE ?', [$pattern])
+                                  ->orWhereRaw('LOWER(mls_number) LIKE ?', [$pattern])
+                                  ->orWhereHas('orders', function ($oq) use ($pattern, $orderIdPattern, $idCastType) {
+                                      $oq->whereRaw("LOWER(CAST(id AS {$idCastType})) LIKE ?", [$orderIdPattern])
+                                         ->orWhereRaw("LOWER(CAST(uuid AS {$idCastType})) LIKE ?", [$pattern]);
+                                  });
+                            });
+                        }
+                    });
+                }
             }
 
             if ($request->filled('status') && $request->input('status') !== 'all') {

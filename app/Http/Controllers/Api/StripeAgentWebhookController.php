@@ -166,7 +166,7 @@ class StripeAgentWebhookController extends Controller
                     'session_created_at' => $session->created ? date('Y-m-d H:i:s', $session->created) : null,
                     'status' => $session->payment_status ==="paid" ? 'succeeded' : 'processing',
                     'payment_method' => $session->payment_method_types[0] ?? 'card',
-                    'payment_type' => $metadata->payment_type === 'service' ? 'partial' : 'full',
+                    'payment_type' => in_array(($metadata->payment_type ?? 'full'), ['service', 'ready_services'], true) ? 'partial' : 'full',
                     'stripe_session_id' => $session->id,
                     'stripe_payment_intent_id' => $session->payment_intent,
                     'stripe_customer_id' => $session->customer,
@@ -374,8 +374,89 @@ class StripeAgentWebhookController extends Controller
                         Log::info(' Order payment status updated to PARTIAL', ['order_id' => $order->id]);
                     }
 
+                    // Handle Batch Payment for Ready Services (e.g. 3 of 5 completed services on the main invoice)
+                    $paymentMetaArray = $payment
+                        ? (is_array($payment->meta) ? $payment->meta : (json_decode($payment->meta, true) ?? []))
+                        : [];
+                    $batchServiceIdsMeta = $paymentMetaArray['metadata']['service_ids'] ?? '';
+                    $batchOrderServiceIds = array_values(array_unique(array_filter(
+                        array_map('intval', explode(',', (string) $batchServiceIdsMeta)),
+                        fn ($id) => $id > 0
+                    )));
+
+                    if (!empty($batchOrderServiceIds)) {
+                        $batchOrderServices = OrderService::where('order_id', $order->id)
+                            ->whereIn('id', $batchOrderServiceIds)
+                            ->get();
+                        $payingAgentId = $invoice?->agent_id ?? $payment?->agent_id;
+
+                        // Mark this paying agent's individual service invoices for the paid batch as 'paid'
+                        // so both normal and split orders keep individual service invoices in sync.
+                        $individualServiceInvoices = \App\Models\Invoice::withoutGlobalScopes()
+                            ->where('order_id', $order->id)
+                            ->whereNotIn('status', ['paid', 'void', 'refunded'])
+                            ->when($payingAgentId, fn ($q) => $q->where('agent_id', $payingAgentId))
+                            ->where(function ($q) {
+                                $q->whereNull('notes')
+                                  ->orWhere(function ($nq) {
+                                      $nq->where('notes', 'not ilike', 'consolidated%')
+                                         ->where('notes', 'not ilike', 'add-on service invoice%')
+                                         ->where('notes', 'not ilike', '%main invoice%')
+                                         ->where('notes', 'not ilike', 'upgrade for%');
+                                  });
+                            })
+                            ->whereHas('items', function ($q) use ($batchOrderServiceIds) {
+                                $q->whereIn('order_service_id', $batchOrderServiceIds)
+                                  ->where('is_extra', false);
+                            })
+                            ->with('items')
+                            ->get()
+                            ->filter(function ($inv) use ($batchOrderServiceIds) {
+                                if ($inv->isAppointmentFee()) {
+                                    return false;
+                                }
+                                $distinctSvcIds = $inv->items
+                                    ->where('is_extra', false)
+                                    ->pluck('order_service_id')
+                                    ->filter()
+                                    ->map(fn ($id) => (int) $id)
+                                    ->unique()
+                                    ->values()
+                                    ->all();
+                                // Only auto-mark paid if ALL base services on this invoice are covered by this batch
+                                return !empty($distinctSvcIds) && empty(array_diff($distinctSvcIds, $batchOrderServiceIds));
+                            });
+
+                        foreach ($individualServiceInvoices as $svcInv) {
+                            $svcInv->update([
+                                'paid_amount' => (float) $svcInv->total,
+                                'status' => 'paid',
+                                'paid_at' => $svcInv->paid_at ?? now(),
+                            ]);
+                        }
+
+                        foreach ($batchOrderServices as $batchOs) {
+                            $hasAnyInvoice = \App\Models\Invoice::withoutGlobalScopes()
+                                ->where('order_id', $order->id)
+                                ->whereNotIn('status', ['void', 'refunded'])
+                                ->whereHas('items', fn ($q) => $q->where('order_service_id', $batchOs->id)->where('is_extra', false))
+                                ->exists();
+
+                            if ($hasAnyInvoice) {
+                                \App\Models\Invoice::syncOrderServicePaymentStatus($order, $batchOs);
+                            } elseif (!$isSplitOrder) {
+                                $batchOs->update(['payment_status' => 'PAID']);
+                            }
+                        }
+
+                        Log::info(' Reconciled batch ready_services payment', [
+                            'order_id' => $order->id,
+                            'order_service_ids' => $batchOrderServiceIds,
+                            'marked_service_invoices' => $individualServiceInvoices->pluck('id')->all(),
+                        ]);
+                    }
                     // Handle Service/Partial Payment
-                    if (($paymentType === 'service' || $paymentType === 'partial') && $serviceUuid) {
+                    elseif (($paymentType === 'service' || $paymentType === 'partial') && $serviceUuid) {
                         $query = OrderService::query();
                         if (is_numeric($serviceUuid)) {
                             $query->where('id', intval($serviceUuid));
@@ -421,6 +502,14 @@ class StripeAgentWebhookController extends Controller
                     // Identify photos that need to be reprocessed without watermarks now that payment is made
                     try {
                         $paidServiceIds = [];
+                        if (!empty($batchOrderServiceIds)) {
+                            $batchSvcIds = OrderService::where('order_id', $order->id)
+                                ->whereIn('id', $batchOrderServiceIds)
+                                ->pluck('service_id')
+                                ->filter()
+                                ->all();
+                            $paidServiceIds = array_merge($paidServiceIds, $batchSvcIds);
+                        }
                         if (($paymentType === 'service' || $paymentType === 'partial') && $serviceUuid) {
                             if (is_numeric($serviceUuid)) {
                                 $os = OrderService::find(intval($serviceUuid));
