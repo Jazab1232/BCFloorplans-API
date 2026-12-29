@@ -2255,9 +2255,23 @@ class QuickBooksService
             try {
                 $qbItem = $this->callReadWithRetry(fn() => $dataService->FindById('Item', $service->quickbooks_item_id), "FindById(Item, {$service->quickbooks_item_id})");
                 if ($qbItem) {
-                    Cache::put($itemVerifyKey, true, 86400);
-                    return $service->quickbooks_item_id;
+                    $isActive = ($qbItem->Active === true || $qbItem->Active === 'true' || $qbItem->Active === 1 || $qbItem->Active === '1');
+                    $nameMatches = strcasecmp(trim((string)($qbItem->Name ?? '')), trim($itemName)) === 0;
+
+                    if ($isActive && $nameMatches) {
+                        Cache::put($itemVerifyKey, true, 86400);
+                        return $service->quickbooks_item_id;
+                    }
+
+                    Log::warning('Cached QB item ID is inactive or belongs to a different item (likely realm change). Clearing cached item ID.', [
+                        'service_id' => $service->id,
+                        'service_name' => $itemName,
+                        'qb_item_id' => $service->quickbooks_item_id,
+                        'qb_item_name' => $qbItem->Name ?? null,
+                        'qb_item_active' => $qbItem->Active ?? null,
+                    ]);
                 }
+                Cache::forget($itemVerifyKey);
                 $service->update(['quickbooks_item_id' => null]);
             } catch (\Exception $e) {
                 $errMsg = $e->getMessage();
@@ -2274,7 +2288,7 @@ class QuickBooksService
         // 2️⃣ Search QB for existing item by name (handles existing client QB setup)
         try {
             $escapedName = str_replace("'", "''", $itemName);
-            $query = "SELECT * FROM Item WHERE Name = '{$escapedName}' AND Type = 'Service' MAXRESULTS 1";
+            $query = "SELECT * FROM Item WHERE Name = '{$escapedName}' AND Type = 'Service' AND Active = true MAXRESULTS 1";
             $items = $this->callReadWithRetry(fn() => $dataService->Query($query), "Query(Item {$itemName})");
 
             if (!empty($items) && is_array($items)) {
@@ -2322,7 +2336,7 @@ class QuickBooksService
             // Handle duplicate name collision if it exists in QB
             if ($errorBody && (strpos($errorBody, 'Duplicate Name Exists Error') !== false || strpos($errorBody, '6240') !== false)) {
                 $escapedName = str_replace("'", "''", $itemName);
-                $existing = $this->callReadWithRetry(fn() => $dataService->Query("SELECT * FROM Item WHERE Name = '{$escapedName}' MAXRESULTS 1"), "Query(Item duplicate {$itemName})");
+                $existing = $this->callReadWithRetry(fn() => $dataService->Query("SELECT * FROM Item WHERE Name = '{$escapedName}' AND Active = true MAXRESULTS 1"), "Query(Item duplicate {$itemName})");
                 if (!empty($existing) && is_array($existing)) {
                     if ($service) {
                         $service->update(['quickbooks_item_id' => $existing[0]->Id]);

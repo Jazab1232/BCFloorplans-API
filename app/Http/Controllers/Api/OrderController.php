@@ -1151,11 +1151,36 @@ class OrderController extends Controller
             return response()->json(['success' => false, 'message' => 'Only admins can change the agent on an order.'], 403);
         }
 
-        if ($request->input('order_status') === 'Cancelled' || $order->order_status === 'Cancelled') {
+        $wasCancelled = $order->order_status === 'Cancelled';
+        $isAddingNewService = false;
+        if ($request->filled('services') && is_array($request->services)) {
+            $existingServiceUuids = $order->services->pluck('uuid')->filter()->all();
+            foreach ($request->services as $incomingService) {
+                if (!is_array($incomingService)) {
+                    continue;
+                }
+                $incomingUuid = $incomingService['uuid'] ?? null;
+                $incomingStatus = strtolower((string) ($incomingService['status'] ?? 'active'));
+                if ($incomingStatus !== 'cancelled' && (empty($incomingUuid) || !in_array($incomingUuid, $existingServiceUuids, true))) {
+                    $isAddingNewService = true;
+                    break;
+                }
+            }
+        }
+
+        if ($request->input('order_status') === 'Cancelled') {
             DB::rollBack();
             return response()->json([
                 'success' => false,
-                'message' => 'Use Cancel Order to cancel an order. Cancelled orders cannot be edited.',
+                'message' => 'Use Cancel Order to cancel an order.',
+            ], 422);
+        }
+
+        if ($wasCancelled && !$isAddingNewService) {
+            DB::rollBack();
+            return response()->json([
+                'success' => false,
+                'message' => 'This order is cancelled and cannot be edited. Add a new service to reopen it.',
             ], 422);
         }
 
@@ -1434,10 +1459,23 @@ class OrderController extends Controller
             $deletedSlotIds = $slotResult['deleted_slot_ids'] ?? [];
         }
 
+        $orderReactivated = false;
         // Create a new invoice for added services
         if (!empty($changes['services_added'])) {
             $newOrderServices = $order->services()->whereIn('uuid', array_column($changes['services_added'], 'uuid'))->get();
             if ($newOrderServices->isNotEmpty()) {
+                if ($wasCancelled) {
+                    $order->update([
+                        'order_status' => 'Processing',
+                        'cancelled_at' => null,
+                        'cancelled_by_type' => null,
+                        'cancelled_by_uuid' => null,
+                        'cancellation_reason' => null,
+                    ]);
+                    $orderReactivated = true;
+                    $changes['order_reactivated'] = true;
+                    $changes['order_status'] = 'Processing';
+                }
                 Invoice::generateForNewServices($order, $newOrderServices);
             }
         }
@@ -1566,7 +1604,7 @@ class OrderController extends Controller
                 $q->whereNull('status')->orWhere('status', '!=', 'cancelled');
             })->get();
 
-            if ($activeServices->isNotEmpty() && strtoupper((string) $order->payment_status) !== 'REFUNDED') {
+            if ($activeServices->isNotEmpty() && ($orderReactivated || strtoupper((string) $order->payment_status) !== 'REFUNDED')) {
                 $paidCount = $activeServices->filter(fn ($s) => strtoupper((string) $s->payment_status) === 'PAID')->count();
                 $totalCount = $activeServices->count();
 
