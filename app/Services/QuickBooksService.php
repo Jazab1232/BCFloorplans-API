@@ -926,6 +926,24 @@ class QuickBooksService
 
                 if (!$qbInvoice || $qbInvoice instanceof \Exception) {
                     $resolvedError = $this->extractQBErrorMessage($dataService, $qbInvoice);
+                    Log::error('QB invoice Add() failed - payload summary', [
+                        'invoice_id' => $invoice->id,
+                        'realm_id' => $org?->qb_realm_id,
+                        'global_tax_calculation' => $invoicePayload['GlobalTaxCalculation'] ?? null,
+                        'apply_tax_after_discount' => $invoicePayload['ApplyTaxAfterDiscount'] ?? null,
+                        'txn_tax_detail' => $invoicePayload['TxnTaxDetail'] ?? null,
+                        'line_tax_codes' => array_map(function ($line) {
+                            if ($line instanceof IPPLine && $line->DetailType === 'SalesItemLineDetail') {
+                                return [
+                                    'item_id' => $line->SalesItemLineDetail->ItemRef->value ?? null,
+                                    'amount' => $line->Amount ?? null,
+                                    'tax_code_ref' => $line->SalesItemLineDetail->TaxCodeRef->value ?? null,
+                                ];
+                            }
+                            return ['type' => $line->DetailType ?? null, 'amount' => $line->Amount ?? null];
+                        }, $invoicePayload['Line'] ?? []),
+                        'error' => $resolvedError,
+                    ]);
                     $this->handleInvalidCustomerError($resolvedError, $invoice, $org);
                     throw new \Exception('QB invoice creation failed: ' . $resolvedError);
                 }
@@ -1449,13 +1467,53 @@ class QuickBooksService
                 }
             }
 
+            // Restrict TaxRateRef candidates to the SalesTaxRateList of the selected TxnTaxCodeRef
+            // so we never pair a Sales TaxCode with a Purchase or different-province TaxRate.
+            $allowedRateIds = null;
+            if ($taxCodeId) {
+                $tcCacheKey = "qb_tax_codes_{$orgCacheId}_{$realmKey}";
+                $cachedTaxCodes = Cache::get($tcCacheKey);
+                if (!empty($cachedTaxCodes) && is_array($cachedTaxCodes)) {
+                    foreach ($cachedTaxCodes as $tc) {
+                        if ((string)($tc->Id ?? '') === (string)$taxCodeId && !empty($tc->SalesTaxRateList?->TaxRateDetail)) {
+                            $details = $tc->SalesTaxRateList->TaxRateDetail;
+                            if (!is_array($details)) {
+                                $details = [$details];
+                            }
+                            $ids = [];
+                            foreach ($details as $d) {
+                                $refVal = $d->TaxRateRef?->value ?? (is_string($d->TaxRateRef ?? null) ? $d->TaxRateRef : null);
+                                if ($refVal !== null && $refVal !== '') {
+                                    $ids[] = (string)$refVal;
+                                }
+                            }
+                            if (!empty($ids)) {
+                                $allowedRateIds = $ids;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            $candidateRates = $qbTaxRates;
+            if (!empty($allowedRateIds)) {
+                $filtered = array_values(array_filter(
+                    $qbTaxRates,
+                    fn($tr) => in_array((string)($tr->Id ?? ''), $allowedRateIds, true)
+                ));
+                if (!empty($filtered)) {
+                    $candidateRates = $filtered;
+                }
+            }
+
             foreach ($invoice->tax_details as $taxName => $taxInfo) {
                 $lineAmt = round((float)($taxInfo['amount'] ?? 0), 2);
                 $lineRate = (float)($taxInfo['rate'] ?? 0);
                 if ($lineAmt <= 0) continue;
 
                 $taxRateRef = null;
-                foreach ($qbTaxRates as $tr) {
+                foreach ($candidateRates as $tr) {
                     if (stripos($tr->Name, $taxName) !== false || (abs((float)$tr->RateValue - $lineRate) < 0.01)) {
                         $taxRateRef = (string)$tr->Id;
                         break;
@@ -1510,12 +1568,12 @@ class QuickBooksService
         $primaryTaxName = $taxNames[0] ?? null;
 
         $combinedName = implode('/', $taxNames);
+        $mappedTaxCodeId = null;
         if ($mappings && is_array($mappings->value)) {
             if (isset($mappings->value[$combinedName])) {
-                return $mappings->value[$combinedName];
-            }
-            if ($primaryTaxName && isset($mappings->value[$primaryTaxName])) {
-                return $mappings->value[$primaryTaxName];
+                $mappedTaxCodeId = (string)$mappings->value[$combinedName];
+            } elseif ($primaryTaxName && isset($mappings->value[$primaryTaxName])) {
+                $mappedTaxCodeId = (string)$mappings->value[$primaryTaxName];
             }
         }
 
@@ -1535,6 +1593,29 @@ class QuickBooksService
                     Cache::put($cacheKey, $taxCodes, 3600);
                 }
             }
+
+            // Validate mapped TaxCode ID against the currently connected QuickBooks company
+            // so a stale sandbox mapping never causes a tax calculation error after switching realms.
+            if ($mappedTaxCodeId) {
+                $existsInCurrentRealm = false;
+                if (!empty($taxCodes) && is_array($taxCodes)) {
+                    foreach ($taxCodes as $tc) {
+                        if ((string)($tc->Id ?? '') === $mappedTaxCodeId) {
+                            $existsInCurrentRealm = true;
+                            break;
+                        }
+                    }
+                }
+                if ($existsInCurrentRealm || empty($taxCodes)) {
+                    return $mappedTaxCodeId;
+                }
+                Log::warning('Mapped QB TaxCode ID not found in active TaxCodes for current realm; falling back to auto-match.', [
+                    'mapped_tax_code_id' => $mappedTaxCodeId,
+                    'realm_id' => $realmKey,
+                    'tax_names' => $taxNames,
+                ]);
+            }
+
             if (!empty($taxCodes) && is_array($taxCodes)) {
                 if (count($taxNames) > 1) {
                     foreach ($taxCodes as $tc) {
