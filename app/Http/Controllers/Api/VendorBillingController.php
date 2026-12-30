@@ -346,7 +346,10 @@ class VendorBillingController extends Controller
             })
             ->whereNull('order_services.vendor_invoice_id')
             ->where('order_services.vendor_paid', false)
-            ->whereNotNull('order_services.vendor_id')
+            ->where(function ($q) {
+                $q->whereNotNull('order_services.vendor_id')
+                  ->orWhereNotNull('order_slots.vendor_id');
+            })
             ->where('order_services.is_completed', true)
             ->where(function ($q) {
                 $q->whereNull('order_services.status')
@@ -370,7 +373,17 @@ class VendorBillingController extends Controller
             });
 
         if ($vendorUuid) {
-            $query->where('order_services.vendor_id', $vendorUuid);
+            $vendorRow = Vendor::where('uuid', $vendorUuid)->first();
+            $vendorNumericId = $vendorRow?->id;
+            $query->where(function ($q) use ($vendorUuid, $vendorNumericId) {
+                $q->where('order_services.vendor_id', $vendorUuid);
+                if ($vendorNumericId) {
+                    $q->orWhere(function ($sub) use ($vendorNumericId) {
+                        $sub->whereNull('order_services.vendor_id')
+                            ->where('order_slots.vendor_id', $vendorNumericId);
+                    });
+                }
+            });
         }
 
         if ($organizationId && $organizationId !== 'all') {
@@ -481,12 +494,23 @@ class VendorBillingController extends Controller
 
         if ($includeAll) {
             $services = OrderService::select('order_services.*')
-                ->where('order_services.vendor_id', $vendor->uuid)
+                ->leftJoin('order_slots', function ($join) {
+                    $join->on('order_slots.order_id', '=', 'order_services.order_id')
+                         ->on('order_slots.service_id', '=', 'order_services.service_id');
+                })
+                ->where(function ($q) use ($vendor) {
+                    $q->where('order_services.vendor_id', $vendor->uuid)
+                      ->orWhere(function ($sub) use ($vendor) {
+                          $sub->whereNull('order_services.vendor_id')
+                              ->where('order_slots.vendor_id', $vendor->id);
+                      });
+                })
                 ->where('order_services.vendor_paid', false)
                 ->where(function ($q) {
                     $q->whereNull('order_services.status')
                       ->orWhere('order_services.status', '!=', 'cancelled');
                 })
+                ->distinct('order_services.id')
                 ->with(['service', 'option', 'order.property', 'order.areas'])
                 ->get();
         } else {
@@ -701,7 +725,7 @@ class VendorBillingController extends Controller
                 'organization_id' => $vendor->organization_id, // Ensure organization_id matches vendor organization
                 'vendor_id' => $vendor->uuid,
                 'status' => 'draft',
-                'currency' => 'usd', // Defaulting to USD as per Stripe logic seen previously
+                'currency' => 'cad', // Defaulting to CAD until per-organization currency settings are added
                 'cycle_start' => $request->cycle_start,
                 'cycle_end' => $request->cycle_end,
                 'notes' => $request->notes,
@@ -927,10 +951,25 @@ class VendorBillingController extends Controller
                 'stripe_account_id' => $vendor->stripe_account_id,
             ]);
             $lower = strtolower($e->getMessage());
-            if (str_contains($lower, 'destination') || str_contains($lower, 'no such account') || str_contains($lower, 'access')) {
+            if (
+                str_contains($lower, 'capabilities') ||
+                str_contains($lower, 'stripe_transfers') ||
+                str_contains($lower, 'cannot receive transfers') ||
+                str_contains($lower, 'onboarding')
+            ) {
                 return response()->json([
                     'success' => false,
-                    'message' => "The vendor's connected Stripe account does not belong to this organization's Stripe account. Please ask the vendor to reconnect their Stripe account under this organization.",
+                    'message' => "The vendor's Stripe onboarding is incomplete and transfers are not enabled yet. Please ask the vendor to finish Stripe setup before paying.",
+                ], 422);
+            }
+            if (
+                str_contains($lower, 'no such destination') ||
+                str_contains($lower, 'no such account') ||
+                str_contains($lower, 'does not have access')
+            ) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "The vendor's connected Stripe account does not belong to this organization's Stripe account. Please ask the vendor to disconnect and reconnect their Stripe account under this organization.",
                 ], 422);
             }
             return response()->json(['success' => false, 'message' => 'Payment failed: ' . $e->getMessage()], 500);

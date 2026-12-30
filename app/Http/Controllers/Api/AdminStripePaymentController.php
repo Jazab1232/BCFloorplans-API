@@ -248,9 +248,11 @@ class AdminStripePaymentController extends Controller
         $stripe = StripeResolverService::clientForOrganization($organization);
 
         try {
+            $currency = strtolower((string) $request->input('currency', 'cad'));
+
             $transfer = $stripe->transfers->create([
                 'amount'      => intval(round((float) $request->amount * 100)),
-                'currency'    => 'usd',
+                'currency'    => $currency,
                 'destination' => $vendor->stripe_account_id,
                 'metadata'    => [
                     'vendor_uuid'     => $vendor->uuid,
@@ -274,10 +276,25 @@ class AdminStripePaymentController extends Controller
             }
 
             $lower = strtolower($e->getMessage());
-            if (str_contains($lower, 'destination') || str_contains($lower, 'no such account') || str_contains($lower, 'access')) {
+            if (
+                str_contains($lower, 'capabilities') ||
+                str_contains($lower, 'stripe_transfers') ||
+                str_contains($lower, 'cannot receive transfers') ||
+                str_contains($lower, 'onboarding')
+            ) {
                 return response()->json([
                     'status'  => 'error',
-                    'message' => "The vendor's connected Stripe account does not belong to this organization's Stripe account. Please ask the vendor to reconnect their Stripe account under this organization.",
+                    'message' => "The vendor's Stripe onboarding is incomplete and transfers are not enabled yet. Please ask the vendor to finish Stripe setup before paying.",
+                ], 422);
+            }
+            if (
+                str_contains($lower, 'no such destination') ||
+                str_contains($lower, 'no such account') ||
+                str_contains($lower, 'does not have access')
+            ) {
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => "The vendor's connected Stripe account does not belong to this organization's Stripe account. Please ask the vendor to disconnect and reconnect their Stripe account under this organization.",
                 ], 422);
             }
 

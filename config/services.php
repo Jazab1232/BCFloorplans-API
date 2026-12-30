@@ -17,6 +17,7 @@ return [
         'key' => env('STRIPE_KEY'),
         'secret' => env('STRIPE_SECRET'),
         'webhook_secret' => env('STRIPE_AGENT_WEBHOOK_SECRET'),
+        'v2_version' => env('STRIPE_V2_VERSION', '2026-11-18.endive'),
     ],
 
     'postmark' => [
