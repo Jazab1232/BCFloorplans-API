@@ -262,7 +262,10 @@ class VendorController extends Controller
 
     public function store(Request $request): JsonResponse
     {
-        Log::info("Vendor store() called", ['payload' => $request->all()]);
+        Log::info("Vendor creation started", [
+            'organization_id' => $request->input('organization_id'),
+            'services_count' => is_array($request->input('services')) ? count($request->input('services')) : 0,
+        ]);
 
         $validator = Validator::make($request->all(), [
             // Vendor
@@ -322,7 +325,7 @@ class VendorController extends Controller
 
 
             // Settings
-            'settings.payment_per_km' => 'required|numeric|min:0',
+            'settings.payment_per_km' => 'nullable|numeric|min:0',
             'settings.is_kilometers' => 'required|boolean',
             'settings.enable_service_area' => 'sometimes|boolean',
             'settings.force_service_area' => 'sometimes|boolean',
@@ -449,21 +452,16 @@ class VendorController extends Controller
             ], 422);
         }
 
-        Log::info("Validation passed");
-
         DB::beginTransaction();
 
         try {
             $data = $validator->validated();
-            Log::info("Validated data", $data);
 
             $vendorUuid = (string) Str::uuid();
-            Log::info("Generated Vendor UUID", ['uuid' => $vendorUuid]);
 
             // -------------------------------
             // CREATE VENDOR
             // -------------------------------
-            Log::info("Creating vendor record...");
             
             $orgId = $data['organization_id'] 
                 ?? (app()->bound('current_organization_id') ? app('current_organization_id') : null)
@@ -492,13 +490,11 @@ class VendorController extends Controller
                 'stripe_connect' => $data['stripe_connect'] ?? false,
                 'pay_outside' => $data['pay_outside'] ?? false,
             ]);
-            Log::info("Vendor created", ['id' => $vendor->id]);
 
 
             // -------------------------------
             // FILES
             // -------------------------------
-            Log::info("Handling file uploads...");
 
             $fileFields = [
                 'avatar' => 'avatar',
@@ -509,7 +505,6 @@ class VendorController extends Controller
             // -------------------------------
             // COMPANY
             // -------------------------------
-            Log::info("Creating vendor company...");
             $company = VendorCompany::create([
                 'uuid' => (string) Str::uuid(),
                 'vendor_id' => $vendor->id,
@@ -518,12 +513,9 @@ class VendorController extends Controller
                 'company_logo' => $data['company_logo'] ?? null,
                 'company_banner' => $data['company_banner'] ?? null,
             ]);
-            Log::info("Company created", ['company_id' => $company->id]);
 
             foreach ($fileFields as $requestKey => $dbField) {
                 if ($request->hasFile($requestKey)) {
-                    Log::info("Uploading file to S3: $requestKey");
-
                     $file = $request->file($requestKey);
                     $filename = Str::uuid() . '.' . $file->getClientOriginalExtension();
                     $path = "vendors/{$vendorUuid}/{$filename}";
@@ -535,8 +527,6 @@ class VendorController extends Controller
                         $company->{$dbField} = $filename;
                         $company->save();
                     }
-
-                    Log::info("$requestKey uploaded to S3", ['path' => $path]);
                 }
             }
 
@@ -544,7 +534,6 @@ class VendorController extends Controller
             // -------------------------------
             // ADDRESSES
             // -------------------------------
-            Log::info("Creating vendor addresses...");
             foreach ($data['addresses'] as $address) {
                 VendorAddress::create([
                     'uuid' => (string) Str::uuid(),
@@ -557,13 +546,11 @@ class VendorController extends Controller
                     'country' => $address['country'] ?? 'Canada',
                 ]);
             }
-            Log::info("Addresses created");
 
 
             // -------------------------------
             // WORK HOURS
             // -------------------------------
-            Log::info("Creating work hours...");
             VendorWorkHour::create([
                 'uuid' => (string) Str::uuid(),
                 'vendor_id' => $vendor->id,
@@ -578,17 +565,15 @@ class VendorController extends Controller
                     : ($data['work_hours']['commute_minutes'] ?? null),
                 'timezone' => $data['work_hours']['timezone'],
             ]);
-            Log::info("Work hours created");
 
 
             // -------------------------------
             // SETTINGS
             // -------------------------------
-            Log::info("Creating vendor settings...");
             VendorSetting::create([
                 'uuid' => (string) Str::uuid(),
                 'vendor_id' => $vendor->id,
-                'payment_per_km' => $data['settings']['payment_per_km'],
+                'payment_per_km' => $data['settings']['payment_per_km'] ?? 0,
                 'is_kilometers' => $data['settings']['is_kilometers'],
                 'enable_service_area' => $data['settings']['enable_service_area'] ?? true,
                 'force_service_area' => $data['settings']['force_service_area'] ?? true,
@@ -610,16 +595,12 @@ class VendorController extends Controller
                 'tax_number_us' => $data['settings']['tax_number_us'] ?? null,
                 'tax_exempt' => $data['settings']['tax_exempt'] ?? false,
             ]);
-            Log::info("Settings created");
 
 
             // -------------------------------
             // SERVICES
             // -------------------------------
-            Log::info("Creating vendor services...");
             foreach ($data['services'] as $service) {
-
-                Log::info("Processing service", ['service_uuid' => $service['service_id']]);
 
                 $svcInput = $service['service_id'];
                 $mainService = is_numeric($svcInput)
@@ -633,51 +614,71 @@ class VendorController extends Controller
                 $unitRate = $service['unit_rate'] ?? $service['vendor_unit_rate'] ?? $mainService->vendor_unit_rate;
                 $hourlyRate = $service['hourly_rate'] ?? $service['vendor_hourly_rate'] ?? $mainService->vendor_hourly_rate;
 
-                $vendorService = VendorService::create([
-                    'vendor_id' => $vendor->id,
-                    'service_id' => $mainService->id,
-                    'status' => $service['status'] ?? true,
-                    'pay_type' => $payType,
-                    'vendor_price' => $vendorPrice,
-                    'sq_ft_rate' => $sqFtRate,
-                    'min_price' => $minPrice,
-                    'unit_rate' => $unitRate,
-                    'hourly_rate' => $hourlyRate,
-                ]);
+                $vendorService = VendorService::updateOrCreate(
+                    [
+                        'vendor_id' => $vendor->id,
+                        'service_id' => $mainService->id,
+                    ],
+                    [
+                        'status' => $service['status'] ?? true,
+                        'pay_type' => $payType,
+                        'vendor_price' => $vendorPrice,
+                        'sq_ft_rate' => $sqFtRate,
+                        'min_price' => $minPrice,
+                        'unit_rate' => $unitRate,
+                        'hourly_rate' => $hourlyRate,
+                    ]
+                );
 
-                Log::info("VendorService created", ['id' => $vendorService->id]);
+                if (isset($service['options']) && is_array($service['options'])) {
+                    foreach ($service['options'] as $opt) {
+                        $optUuid = $opt['option_uuid'] ?? null;
+                        if (!$optUuid) {
+                            continue;
+                        }
 
-                foreach ($service['options'] as $opt) {
-                    Log::info("Creating vendor service option...", $opt);
+                        $option = ProductOption::where('uuid', $optUuid)
+                            ->orWhere('id', is_numeric($optUuid) ? (int) $optUuid : 0)
+                            ->first();
 
-                    $option = ProductOption::where("uuid", $opt["option_uuid"])->firstOrFail();
+                        if (!$option) {
+                            Log::warning("Skipping product option not found in product_options during vendor creation", [
+                                'vendor_id' => $vendor->id,
+                                'service_id' => $mainService->id,
+                                'option_uuid' => $optUuid,
+                            ]);
+                            continue;
+                        }
 
-                    $optPayType = $opt['pay_type'] ?? $opt['vendor_pay_type'] ?? $option->vendor_pay_type ?? 'flat';
-                    $optVendorPrice = isset($opt['vendor_price']) && $opt['vendor_price'] !== '' ? $opt['vendor_price'] : ($option->vendor_price ?? 0.00);
-                    $optSqFtRate = isset($opt['sq_ft_rate']) && $opt['sq_ft_rate'] !== '' ? $opt['sq_ft_rate'] : $option->vendor_sq_ft_rate;
-                    $optMinPrice = isset($opt['min_price']) && $opt['min_price'] !== '' ? $opt['min_price'] : $option->vendor_min_price;
-                    $optUnitRate = isset($opt['unit_rate']) && $opt['unit_rate'] !== '' ? $opt['unit_rate'] : $option->vendor_unit_rate;
-                    $optHourlyRate = isset($opt['hourly_rate']) && $opt['hourly_rate'] !== '' ? $opt['hourly_rate'] : $option->vendor_hourly_rate;
+                        $optPayType = $opt['pay_type'] ?? $opt['vendor_pay_type'] ?? $option->vendor_pay_type ?? 'flat';
+                        $optVendorPrice = isset($opt['vendor_price']) && $opt['vendor_price'] !== '' ? (float) $opt['vendor_price'] : ($option->vendor_price ?? 0.00);
+                        $optSqFtRate = isset($opt['sq_ft_rate']) && $opt['sq_ft_rate'] !== '' ? $opt['sq_ft_rate'] : $option->vendor_sq_ft_rate;
+                        $optMinPrice = isset($opt['min_price']) && $opt['min_price'] !== '' ? $opt['min_price'] : $option->vendor_min_price;
+                        $optUnitRate = isset($opt['unit_rate']) && $opt['unit_rate'] !== '' ? $opt['unit_rate'] : $option->vendor_unit_rate;
+                        $optHourlyRate = isset($opt['hourly_rate']) && $opt['hourly_rate'] !== '' ? $opt['hourly_rate'] : $option->vendor_hourly_rate;
 
-                    VendorServiceOption::create([
-                        "vendor_service_id" => $vendorService->id,
-                        "option_id" => $option->id,
-                        "pay_type" => $optPayType,
-                        "vendor_price" => $optVendorPrice,
-                        "sq_ft_rate" => $optSqFtRate,
-                        "min_price" => $optMinPrice,
-                        "unit_rate" => $optUnitRate,
-                        "hourly_rate" => $optHourlyRate,
-                        "vendor_adjustment_time" => (isset($opt["adjustment_time"]) && is_numeric($opt["adjustment_time"])) ? intval($opt["adjustment_time"]) : null,
-                    ]);
+                        VendorServiceOption::updateOrCreate(
+                            [
+                                'vendor_service_id' => $vendorService->id,
+                                'option_id' => $option->id,
+                            ],
+                            [
+                                'pay_type' => $optPayType,
+                                'vendor_price' => $optVendorPrice,
+                                'sq_ft_rate' => $optSqFtRate,
+                                'min_price' => $optMinPrice,
+                                'unit_rate' => $optUnitRate,
+                                'hourly_rate' => $optHourlyRate,
+                                'vendor_adjustment_time' => (isset($opt['adjustment_time']) && is_numeric($opt['adjustment_time'])) ? intval($opt['adjustment_time']) : null,
+                            ]
+                        );
+                    }
                 }
             }
 
             // portfolio images
             // -------------------------------
             if ($request->has('portfolio_images')) {
-                Log::info("Processing portfolio images...");
-
                 // Get from request, NOT from validated data
                 $portfolioItems = $request->portfolio_images;
 
@@ -687,11 +688,6 @@ class VendorController extends Controller
                             // Check if this is a file (must use hasFile for array items)
                             if ($request->hasFile("portfolio_images.{$index}")) {
                                 $file = $request->file("portfolio_images.{$index}");
-
-                                Log::info("Processing uploaded file", [
-                                    'index' => $index,
-                                    'name' => $file->getClientOriginalName()
-                                ]);
 
                                 // Generate unique filename
                                 $filename = Str::uuid() . '.' . $file->getClientOriginalExtension();
@@ -706,13 +702,9 @@ class VendorController extends Controller
                                     'image_path' => $filename,
                                     'image_type' => 'uploaded',
                                 ]);
-
-                                Log::info("Portfolio file uploaded successfully to S3", ['path' => $path]);
                             }
                             // Check if it's a string (URL)
                             elseif (is_string($item) && !empty(trim($item))) {
-                                Log::info("Processing string/URL", ['index' => $index]);
-
                                 $type = 'tour_reference';
 
                                 // Check if it's a URL
@@ -726,8 +718,6 @@ class VendorController extends Controller
                                     'image_path' => $item,
                                     'image_type' => $type,
                                 ]);
-
-                                Log::info("String/URL saved", ['type' => $type]);
                             }
 
                         } catch (\Exception $e) {
@@ -742,7 +732,12 @@ class VendorController extends Controller
             }
 
             DB::commit();
-            Log::info("Vendor created successfully");
+            Log::info("Vendor created successfully", [
+                'vendor_id' => $vendor->id,
+                'uuid' => $vendor->uuid,
+                'organization_id' => $vendor->organization_id,
+                'services_count' => count($data['services'] ?? []),
+            ]);
 
             return response()->json([
                 'success' => true,
@@ -1032,11 +1027,12 @@ class VendorController extends Controller
         DB::beginTransaction();
 
         try {
-            Log::info("Updating vendor", ['uuid' => $uuid]);
-            Log::info("Request data", $request->all());
+            Log::info("Updating vendor", [
+                'uuid' => $uuid,
+                'services_count' => is_array($request->input('services')) ? count($request->input('services')) : null,
+            ]);
             $vendor = Vendor::where('uuid', $uuid)->firstOrFail();
             $data = $validator->validated();
-            Log::info("Validated data", $request->all());
 
 
             // Update vendor
@@ -1216,24 +1212,10 @@ class VendorController extends Controller
             }
 
 
-            Log::info("Updating vendor services...");
-            Log::info("Services Data", [
-                'services' => $request['services'] ?? null
-            ]);
             if (isset($request['services'])) {
-                Log::info("Incoming Services Payload", [
-                    'services' => $data['services'] ?? null
-                ]);
-
                 $submittedServiceIds = [];
 
                 foreach ($data['services'] as $service) {
-                    Log::info("Processing Vendor Service", [
-                        'vendor_id' => $vendor->id,
-                        'service_uuid_input' => $service['service_id'] ?? null,
-                        'status_input' => $service['status'] ?? null,
-                    ]);
-
                     $svcInput = $service['service_id'];
                     $mainService = is_numeric($svcInput)
                         ? Service::findOrFail((int) $svcInput)
@@ -1329,8 +1311,6 @@ class VendorController extends Controller
             // Portfolio Images
             // Portfolio Images - CORRECTED VERSION
             if ($request->has('portfolio_images')) {
-                Log::info("Processing portfolio images...");
-
                 // Get the portfolio images from request (not from validated data)
                 $portfolioItems = $request->portfolio_images;
 
@@ -1343,12 +1323,6 @@ class VendorController extends Controller
                             // Check if this item is a file (using hasFile for array items)
                             if ($request->hasFile("portfolio_images.{$index}")) {
                                 $file = $request->file("portfolio_images.{$index}");
-
-                                Log::info("Processing uploaded file", [
-                                    'index' => $index,
-                                    'name' => $file->getClientOriginalName(),
-                                    'size' => $file->getSize()
-                                ]);
 
                                 // Validate file (just in case)
                                 if (!$file->isValid()) {
@@ -1369,16 +1343,9 @@ class VendorController extends Controller
                                     'image_path' => $filename,
                                     'image_type' => 'uploaded',
                                 ]);
-
-                                Log::info("Portfolio file uploaded successfully to S3", ['path' => $path]);
                             }
                             // Check if it's a string (URL)
                             elseif (is_string($item) && !empty(trim($item))) {
-                                Log::info("Processing string/URL", [
-                                    'index' => $index,
-                                    'value_length' => strlen($item)
-                                ]);
-
                                 $type = 'tour_reference';
 
                                 // Check if it's a URL
@@ -1392,8 +1359,6 @@ class VendorController extends Controller
                                     'image_path' => $item,
                                     'image_type' => $type,
                                 ]);
-
-                                Log::info("String/URL saved", ['type' => $type]);
                             }
                             // Skip invalid items
                             else {
