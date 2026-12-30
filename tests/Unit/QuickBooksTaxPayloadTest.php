@@ -149,8 +149,8 @@ class QuickBooksTaxPayloadTest extends TestCase
         );
 
         // Pre-mark cached items verified so no FindById network assumptions exist
-        Cache::put('qb_item_verified_realm-ca-1_1_55', true, 3600);
-        Cache::put('qb_item_verified_realm-ca-1_2_57', true, 3600);
+        Cache::put('qb_item_verified_v2_realm-ca-1_1_55', true, 3600);
+        Cache::put('qb_item_verified_v2_realm-ca-1_2_57', true, 3600);
 
         $service = new QuickBooksService();
         $ref = new \ReflectionProperty(QuickBooksService::class, 'organization');
@@ -196,8 +196,8 @@ class QuickBooksTaxPayloadTest extends TestCase
             ]
         );
 
-        Cache::put('qb_item_verified_realm-us-on_1_55', true, 3600);
-        Cache::put('qb_item_verified_realm-us-on_2_57', true, 3600);
+        Cache::put('qb_item_verified_v2_realm-us-on_1_55', true, 3600);
+        Cache::put('qb_item_verified_v2_realm-us-on_2_57', true, 3600);
 
         $service = new QuickBooksService();
         $ref = new \ReflectionProperty(QuickBooksService::class, 'organization');
@@ -229,8 +229,8 @@ class QuickBooksTaxPayloadTest extends TestCase
 
         $ds = $this->makeStubDataService('US', false);
 
-        Cache::put('qb_item_verified_realm-us-off_1_55', true, 3600);
-        Cache::put('qb_item_verified_realm-us-off_2_57', true, 3600);
+        Cache::put('qb_item_verified_v2_realm-us-off_1_55', true, 3600);
+        Cache::put('qb_item_verified_v2_realm-us-off_2_57', true, 3600);
 
         $service = new QuickBooksService();
         $ref = new \ReflectionProperty(QuickBooksService::class, 'organization');

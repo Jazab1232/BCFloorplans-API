@@ -2234,7 +2234,7 @@ class QuickBooksService
     {
         $itemName = $service ? $service->name : $fallbackName;
         $realmKey = $this->organization?->qb_realm_id ?? 'default';
-        $namedCacheKey = !$service ? "qb_named_item_{$realmKey}_" . md5(strtolower($itemName)) : null;
+        $namedCacheKey = !$service ? "qb_named_item_v2_{$realmKey}_" . md5(strtolower($itemName)) : null;
 
         if ($namedCacheKey && ($cachedId = Cache::get($namedCacheKey))) {
             return (string)$cachedId;
@@ -2242,7 +2242,7 @@ class QuickBooksService
 
         // 1️⃣ Check if service already has QB item ID
         if ($service && $service->quickbooks_item_id) {
-            $itemVerifyKey = "qb_item_verified_{$realmKey}_{$service->id}_{$service->quickbooks_item_id}";
+            $itemVerifyKey = "qb_item_verified_v2_{$realmKey}_{$service->id}_{$service->quickbooks_item_id}";
 
             if (Cache::get($itemVerifyKey)) {
                 return $service->quickbooks_item_id;
