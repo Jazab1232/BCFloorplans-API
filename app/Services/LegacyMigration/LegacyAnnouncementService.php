@@ -77,21 +77,35 @@ class LegacyAnnouncementService
         $vendorsAllActive = $this->countEligibleRecipients($orgId, 'vendors', 'all_active');
         $vendorsAlreadySent = $this->countPreviouslyAnnounced($orgId, 'vendor');
 
-        $sampleAgents = DB::table('agents')
+        $agentHasMigrated = LegacyLedgerService::targetHasColumn('agents', 'is_legacy_migrated');
+        $agentSelect = ['id', 'first_name', 'last_name', 'email'];
+        foreach (['company_name', 'requires_password_setup', 'is_legacy_migrated'] as $col) {
+            if (LegacyLedgerService::targetHasColumn('agents', $col)) {
+                $agentSelect[] = $col;
+            }
+        }
+        $sampleAgentsQ = DB::table('agents')
             ->where('organization_id', $orgId)
-            ->where('status', true)
-            ->orderByDesc('is_legacy_migrated')
-            ->orderBy('id')
-            ->limit(15)
-            ->get(['id', 'first_name', 'last_name', 'email', 'company_name', 'requires_password_setup', 'is_legacy_migrated']);
+            ->where('status', true);
+        if ($agentHasMigrated) {
+            $sampleAgentsQ->orderByDesc('is_legacy_migrated');
+        }
+        $sampleAgents = $sampleAgentsQ->orderBy('id')->limit(15)->get($agentSelect);
 
-        $sampleVendors = DB::table('vendors')
+        $vendorHasMigrated = LegacyLedgerService::targetHasColumn('vendors', 'is_legacy_migrated');
+        $vendorSelect = ['id', 'first_name', 'last_name', 'email'];
+        foreach (['requires_password_setup', 'is_legacy_migrated'] as $col) {
+            if (LegacyLedgerService::targetHasColumn('vendors', $col)) {
+                $vendorSelect[] = $col;
+            }
+        }
+        $sampleVendorsQ = DB::table('vendors')
             ->where('organization_id', $orgId)
-            ->where('status', true)
-            ->orderByDesc('is_legacy_migrated')
-            ->orderBy('id')
-            ->limit(15)
-            ->get(['id', 'first_name', 'last_name', 'email', 'requires_password_setup', 'is_legacy_migrated']);
+            ->where('status', true);
+        if ($vendorHasMigrated) {
+            $sampleVendorsQ->orderByDesc('is_legacy_migrated');
+        }
+        $sampleVendors = $sampleVendorsQ->orderBy('id')->limit(15)->get($vendorSelect);
 
         return [
             'templates' => [
@@ -146,7 +160,7 @@ class LegacyAnnouncementService
             ->orderByDesc('id')
             ->first();
 
-        if ($existing) {
+        if ($existing && trim(strip_tags((string) $existing->content)) !== '') {
             return $existing;
         }
 
@@ -186,7 +200,7 @@ HTML;
 HTML;
         }
 
-        return EmailTemplate::withoutGlobalScopes()->create([
+        $payload = [
             'organization_id' => $org->id,
             'title' => $subject,
             'content' => $this->sanitizer->sanitize($content),
@@ -196,7 +210,14 @@ HTML;
             'recipient_type' => [$role],
             'sort_order' => $audience === 'vendors' ? 902 : 901,
             'is_active' => true,
-        ]);
+        ];
+
+        if ($existing) {
+            $existing->update($payload);
+            return $existing->fresh();
+        }
+
+        return EmailTemplate::withoutGlobalScopes()->create($payload);
     }
 
     public function saveTemplate(int $orgId, string $audience, string $subject, string $content): EmailTemplate
@@ -216,7 +237,7 @@ HTML;
         return $template->fresh();
     }
 
-    public function resolvePortalBaseUrl(Organization $org, ?string $override = null): string
+    public function resolvePortalBaseUrl(Organization $org, ?string $override = null, string $audience = 'agents'): string
     {
         $cleanOverride = trim((string) $override);
         if ($cleanOverride !== '' && filter_var($cleanOverride, FILTER_VALIDATE_URL)) {
@@ -224,13 +245,31 @@ HTML;
         }
 
         if (LegacyLedgerService::targetHasTable('organization_domains')) {
-            $domain = DB::table('organization_domains')
+            $domains = DB::table('organization_domains')
                 ->where('organization_id', $org->id)
-                ->orderByDesc('is_primary')
                 ->orderBy('id')
-                ->value('domain');
+                ->get(['domain', 'portal_type']);
+
+            $preferredOrder = $audience === 'vendors'
+                ? ['vendor', 'agent', 'admin']
+                : ['agent', 'admin', 'vendor'];
+
+            $domain = null;
+            foreach ($preferredOrder as $portalType) {
+                $match = $domains->firstWhere('portal_type', $portalType);
+                if ($match && !empty($match->domain)) {
+                    $domain = (string) $match->domain;
+                    break;
+                }
+            }
+            if (!$domain) {
+                $fallbackMatch = $domains->first(fn ($d) => ($d->portal_type ?? '') !== 'tours' && !empty($d->domain));
+                if ($fallbackMatch) {
+                    $domain = (string) $fallbackMatch->domain;
+                }
+            }
             if ($domain) {
-                $d = trim((string) $domain);
+                $d = trim($domain);
                 return str_starts_with($d, 'http') ? rtrim($d, '/') : 'https://' . rtrim($d, '/');
             }
         }
@@ -247,7 +286,7 @@ HTML;
         bool $generateRealToken = false
     ): array {
         $role = $audience === 'vendors' ? 'vendor' : 'agent';
-        $baseUrl = $this->resolvePortalBaseUrl($org, $portalBaseUrl);
+        $baseUrl = $this->resolvePortalBaseUrl($org, $portalBaseUrl, $audience);
         $email = strtolower(trim((string) ($recipient->email ?? '')));
         $firstName = trim((string) ($recipient->first_name ?? ''));
         $lastName = trim((string) ($recipient->last_name ?? ''));
@@ -351,6 +390,10 @@ HTML;
 
     public function createAndStartCampaign(int $orgId, array $payload, ?int $userId = null): LegacyAnnouncementCampaign
     {
+        if (!LegacyLedgerService::targetHasTable('legacy_announcement_campaigns') || !LegacyLedgerService::targetHasTable('legacy_announcement_recipients')) {
+            throw new RuntimeException('Announcement tables are not migrated yet. Please run "php artisan migrate --force" on the API server.');
+        }
+
         $org = Organization::findOrFail($orgId);
         $audience = in_array(($payload['audience'] ?? 'agents'), ['agents', 'vendors'], true)
             ? (string) $payload['audience']
@@ -749,7 +792,10 @@ HTML;
         $table = $audience === 'vendors' ? 'vendors' : 'agents';
         $role = $audience === 'vendors' ? 'vendor' : 'agent';
 
-        $select = ['id', 'first_name', 'last_name', 'email', 'requires_password_setup'];
+        $select = ['id', 'first_name', 'last_name', 'email'];
+        if (LegacyLedgerService::targetHasColumn($table, 'requires_password_setup')) {
+            $select[] = 'requires_password_setup';
+        }
         if (LegacyLedgerService::targetHasColumn($table, 'company_name')) {
             $select[] = 'company_name';
         }
@@ -759,19 +805,27 @@ HTML;
             ->where('status', true);
 
         if ($scope === 'migrated_only') {
-            $mappedIds = DB::table('legacy_migration_maps')
-                ->where('organization_id', $orgId)
-                ->where('entity_type', $role)
-                ->pluck('new_id')
-                ->map(fn ($id) => (int) $id)
-                ->all();
+            $mappedIds = LegacyLedgerService::targetHasTable('legacy_migration_maps')
+                ? DB::table('legacy_migration_maps')
+                    ->where('organization_id', $orgId)
+                    ->where('entity_type', $role)
+                    ->pluck('new_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all()
+                : [];
 
             $q->where(function ($sub) use ($mappedIds, $table) {
+                $hasCond = false;
                 if (LegacyLedgerService::targetHasColumn($table, 'is_legacy_migrated')) {
                     $sub->where('is_legacy_migrated', true);
+                    $hasCond = true;
                 }
                 if (!empty($mappedIds)) {
                     $sub->orWhereIn('id', $mappedIds);
+                    $hasCond = true;
+                }
+                if (!$hasCond) {
+                    $sub->whereRaw('1 = 0');
                 }
             });
         } elseif ($scope === 'selected') {
@@ -800,7 +854,7 @@ HTML;
         $rows = $q->orderBy('id')->get($select);
 
         $alreadySentEmails = [];
-        if ($skipPrev) {
+        if ($skipPrev && LegacyLedgerService::targetHasTable('legacy_announcement_recipients')) {
             $alreadySentEmails = array_flip(
                 DB::table('legacy_announcement_recipients')
                     ->where('organization_id', $orgId)
@@ -933,6 +987,9 @@ HTML;
 
     protected function countPreviouslyAnnounced(int $orgId, string $role): int
     {
+        if (!LegacyLedgerService::targetHasTable('legacy_announcement_recipients')) {
+            return 0;
+        }
         return DB::table('legacy_announcement_recipients')
             ->where('organization_id', $orgId)
             ->where('recipient_type', $role)
@@ -944,7 +1001,10 @@ HTML;
     protected function resolveSampleRecipient(int $orgId, string $audience, ?int $sampleId = null): object
     {
         $table = $audience === 'vendors' ? 'vendors' : 'agents';
-        $select = ['id', 'first_name', 'last_name', 'email', 'requires_password_setup'];
+        $select = ['id', 'first_name', 'last_name', 'email'];
+        if (LegacyLedgerService::targetHasColumn($table, 'requires_password_setup')) {
+            $select[] = 'requires_password_setup';
+        }
         if (LegacyLedgerService::targetHasColumn($table, 'company_name')) {
             $select[] = 'company_name';
         }
@@ -956,12 +1016,13 @@ HTML;
             }
         }
 
-        $migrated = DB::table($table)
+        $migratedQ = DB::table($table)
             ->where('organization_id', $orgId)
-            ->where('status', true)
-            ->orderByDesc('is_legacy_migrated')
-            ->orderBy('id')
-            ->first($select);
+            ->where('status', true);
+        if (LegacyLedgerService::targetHasColumn($table, 'is_legacy_migrated')) {
+            $migratedQ->orderByDesc('is_legacy_migrated');
+        }
+        $migrated = $migratedQ->orderBy('id')->first($select);
 
         if ($migrated) {
             return $migrated;

@@ -26,6 +26,7 @@ use QuickBooksOnline\API\Data\IPPSalesItemLineDetail;
 use QuickBooksOnline\API\Data\IPPDiscountLineDetail;
 use QuickBooksOnline\API\Core\OAuth\OAuth2\OAuth2AccessToken;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\DB;
 use App\Models\User;
@@ -875,7 +876,7 @@ class QuickBooksService
                         ?? ($invoice->organization_id ? \App\Models\Organization::find($invoice->organization_id) : null);
                     $dataService = $this->getDataService($org);
 
-                    $updatedInvoice = $this->rebuildAndUpdateQBInvoice($dataService, $invoice, $org);
+                    $updatedInvoice = $this->rebuildAndUpdateQBInvoice($dataService, $invoice, $org, $log);
                     $syncedPaymentIds = $this->syncPendingPaymentsForOrder($dataService, $invoice, $updatedInvoice);
 
                     $log->update([
@@ -920,32 +921,74 @@ class QuickBooksService
 
                 // 2. Build payload (respecting CA GTM vs US UsingSalesTax vs fallback)
                 $invoicePayload = $this->prepareInvoicePayload($dataService, $invoice, $org, $customerId);
+                $useRest = $this->hasRestCredentials($org);
+                $serializedPayload = $useRest
+                    ? $this->serializeInvoicePayloadForRest($invoicePayload)
+                    : $this->serializePayloadForLog($invoicePayload);
 
-                $invoiceObj = Invoice::create($invoicePayload);
-                $qbInvoice = $dataService->Add($invoiceObj);
+                $log->update([
+                    'payload' => $serializedPayload,
+                    'qb_doc_number' => $invoicePayload['DocNumber'] ?? null,
+                ]);
+
+                if ($useRest) {
+                    $restResult = $this->qbRestPostInvoice($invoicePayload, $org);
+                    $qbInvoice = $restResult['invoice'];
+                    $resolvedError = $restResult['error'];
+                    $rawBody = $restResult['raw_body'];
+                } else {
+                    $invoiceObj = Invoice::create($invoicePayload);
+                    $qbInvoice = $dataService->Add($invoiceObj);
+                    $resolvedError = (!$qbInvoice || $qbInvoice instanceof \Exception)
+                        ? $this->extractQBErrorMessage($dataService, $qbInvoice)
+                        : null;
+                    $rawBody = (!$qbInvoice || $qbInvoice instanceof \Exception)
+                        ? $this->getLastErrorResponseBody($dataService)
+                        : null;
+                }
 
                 if (!$qbInvoice || $qbInvoice instanceof \Exception) {
-                    $resolvedError = $this->extractQBErrorMessage($dataService, $qbInvoice);
-                    Log::error('QB invoice Add() failed - payload summary', [
-                        'invoice_id' => $invoice->id,
-                        'realm_id' => $org?->qb_realm_id,
-                        'global_tax_calculation' => $invoicePayload['GlobalTaxCalculation'] ?? null,
-                        'apply_tax_after_discount' => $invoicePayload['ApplyTaxAfterDiscount'] ?? null,
-                        'txn_tax_detail' => $invoicePayload['TxnTaxDetail'] ?? null,
-                        'line_tax_codes' => array_map(function ($line) {
-                            if ($line instanceof IPPLine && $line->DetailType === 'SalesItemLineDetail') {
-                                return [
-                                    'item_id' => $line->SalesItemLineDetail->ItemRef->value ?? null,
-                                    'amount' => $line->Amount ?? null,
-                                    'tax_code_ref' => $line->SalesItemLineDetail->TaxCodeRef->value ?? null,
-                                ];
-                            }
-                            return ['type' => $line->DetailType ?? null, 'amount' => $line->Amount ?? null];
-                        }, $invoicePayload['Line'] ?? []),
-                        'error' => $resolvedError,
-                    ]);
-                    $this->handleInvalidCustomerError($resolvedError, $invoice, $org);
-                    throw new \Exception('QB invoice creation failed: ' . $resolvedError);
+                    $resolvedError = $resolvedError ?: 'Unknown QuickBooks API error';
+
+                    if (
+                        stripos($resolvedError, 'Duplicate Document Number') !== false
+                        && preg_match('/TxnType=Invoice\s+with\s+TxnId=(\d+)/i', $resolvedError, $dupMatch)
+                    ) {
+                        $existingQbId = $dupMatch[1];
+                        Log::info("QB sync: Duplicate DocNumber detected; linking Invoice #{$invoice->id} to existing QB Invoice #{$existingQbId} and updating in place.");
+                        $invoice->update(['quickbooks_invoice_id' => $existingQbId]);
+                        $qbInvoice = $this->rebuildAndUpdateQBInvoice($dataService, $invoice, $org, $log);
+                    } else {
+                        $errorResponse = [
+                            'available_tax_codes' => $this->summarizeAvailableTaxCodes($dataService, $invoice),
+                        ];
+                        if (!empty($rawBody)) {
+                            $errorResponse['raw_error'] = $rawBody;
+                        }
+                        $log->update([
+                            'response' => $errorResponse,
+                        ]);
+                        Log::error('QB invoice Add() failed - payload summary', [
+                            'invoice_id' => $invoice->id,
+                            'realm_id' => $org?->qb_realm_id,
+                            'global_tax_calculation' => $invoicePayload['GlobalTaxCalculation'] ?? null,
+                            'apply_tax_after_discount' => $invoicePayload['ApplyTaxAfterDiscount'] ?? null,
+                            'txn_tax_detail' => $invoicePayload['TxnTaxDetail'] ?? null,
+                            'line_tax_codes' => array_map(function ($line) {
+                                if ($line instanceof IPPLine && $line->DetailType === 'SalesItemLineDetail') {
+                                    return [
+                                        'item_id' => $line->SalesItemLineDetail->ItemRef->value ?? null,
+                                        'amount' => $line->Amount ?? null,
+                                        'tax_code_ref' => $line->SalesItemLineDetail->TaxCodeRef->value ?? null,
+                                    ];
+                                }
+                                return ['type' => $line->DetailType ?? null, 'amount' => $line->Amount ?? null];
+                            }, $invoicePayload['Line'] ?? []),
+                            'error' => $resolvedError,
+                        ]);
+                        $this->handleInvalidCustomerError($resolvedError, $invoice, $org);
+                        throw new \Exception('QB invoice creation failed: ' . $resolvedError);
+                    }
                 }
 
                 $invoice->update([
@@ -987,16 +1030,27 @@ class QuickBooksService
     /**
      * Rebuild lines/tax/discount payload for an already-synced QB Invoice and update it in place.
      */
-    protected function rebuildAndUpdateQBInvoice($dataService, \App\Models\Invoice $invoice, ?Organization $org = null)
+    protected function rebuildAndUpdateQBInvoice($dataService, \App\Models\Invoice $invoice, ?Organization $org = null, ?QbSyncLog $log = null)
     {
         $qbInvoiceId = (string)$invoice->quickbooks_invoice_id;
-        $existingQbInvoice = $this->callReadWithRetry(
-            fn() => $dataService->FindById('Invoice', $qbInvoiceId),
-            "FindById(Invoice, {$qbInvoiceId})"
-        );
+        $useRest = $this->hasRestCredentials($org);
+
+        if ($useRest) {
+            $existingQbInvoice = $this->callReadWithRetry(
+                fn() => $this->qbRestFetchInvoice($qbInvoiceId, $org),
+                "RestFetch(Invoice, {$qbInvoiceId})"
+            );
+        } else {
+            $existingQbInvoice = $this->callReadWithRetry(
+                fn() => $dataService->FindById('Invoice', $qbInvoiceId),
+                "FindById(Invoice, {$qbInvoiceId})"
+            );
+        }
 
         if (!$existingQbInvoice || $existingQbInvoice instanceof \Exception) {
-            $err = $this->extractQBErrorMessage($dataService, $existingQbInvoice);
+            $err = $useRest
+                ? (($existingQbInvoice instanceof \Exception) ? $existingQbInvoice->getMessage() : 'Unknown REST error')
+                : $this->extractQBErrorMessage($dataService, $existingQbInvoice);
             throw new \Exception("Failed to fetch existing QB invoice #{$qbInvoiceId} for update: {$err}");
         }
 
@@ -1021,23 +1075,65 @@ class QuickBooksService
             $invoicePayload['TxnDate'] = $existingQbInvoice->TxnDate;
         }
 
-        $updatedObj = Invoice::update($existingQbInvoice, $invoicePayload);
+        // Build a sparse update payload instead of Invoice::update($existingQbInvoice, ...)
+        // so undeclared dynamic QBO properties (e.g. AllowOnlineAffirmPayment) never crash FacadeHelper.
+        $updatePayload = array_merge($invoicePayload, [
+            'Id' => (string) $existingQbInvoice->Id,
+            'SyncToken' => (string) $existingQbInvoice->SyncToken,
+            'sparse' => true,
+        ]);
 
-        // FacadeHelper::mergeObj does not unset omitted properties, so explicitly clear
-        // tax fields when switching to a payload mode that omits them (e.g. UsingSalesTax=false).
-        if (!array_key_exists('TxnTaxDetail', $invoicePayload)) {
-            $updatedObj->TxnTaxDetail = null;
-        }
-        if (!array_key_exists('GlobalTaxCalculation', $invoicePayload)) {
-            $updatedObj->GlobalTaxCalculation = null;
-        }
-        if (!array_key_exists('ApplyTaxAfterDiscount', $invoicePayload)) {
-            $updatedObj->ApplyTaxAfterDiscount = null;
+        if ($log) {
+            $log->update([
+                'payload' => $useRest
+                    ? $this->serializeInvoicePayloadForRest($updatePayload)
+                    : $this->serializePayloadForLog($invoicePayload),
+                'qb_doc_number' => $invoicePayload['DocNumber'] ?? null,
+            ]);
         }
 
-        $qbUpdated = $dataService->Update($updatedObj);
+        if ($useRest) {
+            $restResult = $this->qbRestPostInvoice($updatePayload, $org);
+            $qbUpdated = $restResult['invoice'];
+            $resolvedError = $restResult['error'];
+            $rawBody = $restResult['raw_body'];
+        } else {
+            $updatedObj = Invoice::create($updatePayload);
+
+            // FacadeHelper::mergeObj does not unset omitted properties, so explicitly clear
+            // tax fields when switching to a payload mode that omits them (e.g. UsingSalesTax=false).
+            if (!array_key_exists('TxnTaxDetail', $invoicePayload)) {
+                $updatedObj->TxnTaxDetail = null;
+            }
+            if (!array_key_exists('GlobalTaxCalculation', $invoicePayload)) {
+                $updatedObj->GlobalTaxCalculation = null;
+            }
+            if (!array_key_exists('ApplyTaxAfterDiscount', $invoicePayload)) {
+                $updatedObj->ApplyTaxAfterDiscount = null;
+            }
+
+            $qbUpdated = $dataService->Update($updatedObj);
+            $resolvedError = (!$qbUpdated || $qbUpdated instanceof \Exception)
+                ? $this->extractQBErrorMessage($dataService, $qbUpdated)
+                : null;
+            $rawBody = (!$qbUpdated || $qbUpdated instanceof \Exception)
+                ? $this->getLastErrorResponseBody($dataService)
+                : null;
+        }
+
         if (!$qbUpdated || $qbUpdated instanceof \Exception) {
-            $resolvedError = $this->extractQBErrorMessage($dataService, $qbUpdated);
+            $resolvedError = $resolvedError ?: 'Unknown QuickBooks API error';
+            if ($log) {
+                $errorResponse = [
+                    'available_tax_codes' => $this->summarizeAvailableTaxCodes($dataService, $invoice),
+                ];
+                if (!empty($rawBody)) {
+                    $errorResponse['raw_error'] = $rawBody;
+                }
+                $log->update([
+                    'response' => $errorResponse,
+                ]);
+            }
             $this->handleInvalidCustomerError($resolvedError, $invoice, $org);
             throw new \Exception('QB invoice update failed: ' . $resolvedError);
         }
@@ -1058,8 +1154,8 @@ class QuickBooksService
         $taxAmount = round((float)($invoice->tax_amount ?? 0), 2);
         $taxCodeId = $this->resolveTaxCodeId($dataService, $invoice, $isUSCompany);
 
-        // Determine per-line TaxCodeRef before constructing lines:
-        // - Canadian GTM: actual mapped/matched QB TaxCode ID (e.g. GST/PST)
+        // Determine default per-line TaxCodeRef before constructing lines:
+        // - Canadian GTM: resolved per item via GST/PST flags (falling back to invoice-level TaxCode)
         // - US + SalesTax enabled: 'TAX' if taxable, 'NON' otherwise
         // - US + SalesTax disabled: 'NON' (QBO strips TxnTaxDetail when UsingSalesTax=false)
         $lineTaxCode = null;
@@ -1072,6 +1168,8 @@ class QuickBooksService
         // Build service lines + aggregate negative discounts
         $lines = [];
         $totalDiscount = 0.0;
+        $positiveLinesTotal = 0.0;
+        $hasAnyLineTaxCode = false;
         $discountBreakdown = [];
 
         foreach ($invoice->items as $item) {
@@ -1085,16 +1183,29 @@ class QuickBooksService
                 continue;
             }
 
+            $positiveLinesTotal += $itemAmount;
             $service = $item->orderService?->service;
             $fallbackName = !empty($item->description) ? trim(explode("\n", $item->description)[0]) : 'Service';
             $itemId = $this->getOrCreateServiceItem($dataService, $service, $fallbackName);
+
+            $itemTaxCode = $lineTaxCode;
+            if (!$isUSCompany) {
+                $desiredTaxNames = $this->resolveDesiredTaxNamesForItem($invoice, $item, $org);
+                $resolvedItemTaxCode = $this->resolveTaxCodeForTaxNames($dataService, $invoice, $desiredTaxNames, false);
+                if ($resolvedItemTaxCode !== null) {
+                    $itemTaxCode = $resolvedItemTaxCode;
+                }
+            }
+            if (!empty($itemTaxCode)) {
+                $hasAnyLineTaxCode = true;
+            }
 
             $lines[] = $this->createInvoiceLine(
                 $itemId,
                 $item->quantity,
                 $itemAmount,
                 $item->description,
-                $lineTaxCode,
+                $itemTaxCode,
                 false
             );
         }
@@ -1113,6 +1224,11 @@ class QuickBooksService
                     $totalDiscount += $absAmount;
                     $discountBreakdown[] = "{$serviceName}: -$" . number_format($absAmount, 2);
                     continue;
+                }
+
+                $positiveLinesTotal += $amount;
+                if (!empty($lineTaxCode)) {
+                    $hasAnyLineTaxCode = true;
                 }
 
                 $itemId = $this->getOrCreateServiceItem($dataService, $service, $serviceName);
@@ -1134,6 +1250,10 @@ class QuickBooksService
                 ? "Services for Order #{$invoice->order_id}"
                 : "Services for Invoice #{$invoice->invoice_number}";
             $fallbackAmt = (float)($invoice->subtotal ?: ($invoice->total ?: ($invoice->paid_amount ?: 0)));
+            $positiveLinesTotal += $fallbackAmt;
+            if (!empty($lineTaxCode)) {
+                $hasAnyLineTaxCode = true;
+            }
 
             $lines[] = $this->createInvoiceLine(
                 $fallbackItemId,
@@ -1165,7 +1285,10 @@ class QuickBooksService
             }
         }
 
-        $taxableNet = max(0, (float)$invoice->subtotal - $totalDiscount);
+        // Avoid double-subtracting discount when invoice->subtotal is already net of discount
+        $taxableNet = $positiveLinesTotal > 0
+            ? max(0, round($positiveLinesTotal - $totalDiscount, 2))
+            : max(0, round((float)$invoice->subtotal, 2));
         $invoicePayload = [
             'CustomerRef' => ['value' => $customerId],
             'DocNumber'   => $this->formatDocNumber($invoice->invoice_number),
@@ -1199,8 +1322,11 @@ class QuickBooksService
                     }
                 }
             } else {
-                // Canadian GTM: full TxnTaxDetail with TaxCodeRef + TaxLine breakdown
-                $txnTaxDetail = $this->buildTxnTaxDetail($dataService, $invoice, $taxCodeId, $taxableNet);
+                // Canadian GTM: omit TxnTaxDetail when per-line TaxCodeRef is set so QBO Canada
+                // computes TotalTax and TaxLine natively without TxnTaxCodeRef/Purchase-TaxRateRef conflicts.
+                $txnTaxDetail = $hasAnyLineTaxCode
+                    ? null
+                    : $this->buildTxnTaxDetail($dataService, $invoice, $taxCodeId, $taxableNet);
             }
 
             if ($useNativeTaxBox) {
@@ -1250,13 +1376,24 @@ class QuickBooksService
     }
 
     /**
+     * Safely retrieve the raw response body from DataService::getLastError(),
+     * which returns false (not null) in Intuit's SDK when no error object is set.
+     */
+    protected function getLastErrorResponseBody($dataService): ?string
+    {
+        $error = $dataService->getLastError();
+        return (is_object($error) && method_exists($error, 'getResponseBody'))
+            ? $error->getResponseBody()
+            : null;
+    }
+
+    /**
      * Extract human-readable error message from a failed QuickBooks SDK operation.
      */
     protected function extractQBErrorMessage($dataService, $qbResult): string
     {
-        $error = $dataService->getLastError();
         $sdkMsg = ($qbResult instanceof \Exception) ? $qbResult->getMessage() : null;
-        $errorBody = $error?->getResponseBody();
+        $errorBody = $this->getLastErrorResponseBody($dataService);
 
         $detailMsg = null;
         if ($errorBody) {
@@ -1548,109 +1685,719 @@ class QuickBooksService
     }
 
     /**
-     * ✅ NEW: Resolve QuickBooks TaxCode ID from Invoice tax_details
+     * Check whether the organization has credentials for direct QBO REST JSON calls.
      */
-    protected function resolveTaxCodeId($dataService, \App\Models\Invoice $invoice, bool $isUSCompany = false): ?string
+    protected function hasRestCredentials(?Organization $org = null): bool
     {
-        if (empty($invoice->tax_details) || !is_array($invoice->tax_details)) return null;
+        $targetOrg = $org ?? $this->organization;
+        return !empty($targetOrg?->qb_access_token) && !empty($targetOrg?->qb_realm_id);
+    }
 
-        if ($isUSCompany) {
-            return 'TAX';
-        }
+    /**
+     * Resolve the Intuit QBO REST API base URL for the configured environment.
+     */
+    protected function getQbRestBaseUrl(): string
+    {
+        return config('quickbooks.environment') === 'production'
+            ? 'https://quickbooks.api.intuit.com'
+            : 'https://sandbox-quickbooks.api.intuit.com';
+    }
 
-        $orgUuid = $invoice->order?->organization?->uuid ?? null;
-        $mappings = null;
-        if ($orgUuid) {
-            $mappings = \App\Models\Setting::where('org_id', $orgUuid)->where('key', 'quickbooks_tax_mappings')->first();
-        }
-
-        $taxNames = array_keys($invoice->tax_details);
-        $primaryTaxName = $taxNames[0] ?? null;
-
-        $combinedName = implode('/', $taxNames);
-        $mappedTaxCodeId = null;
-        if ($mappings && is_array($mappings->value)) {
-            if (isset($mappings->value[$combinedName])) {
-                $mappedTaxCodeId = (string)$mappings->value[$combinedName];
-            } elseif ($primaryTaxName && isset($mappings->value[$primaryTaxName])) {
-                $mappedTaxCodeId = (string)$mappings->value[$primaryTaxName];
+    /**
+     * Recursively remove null values and empty nested arrays from a payload.
+     */
+    protected function stripNullsRecursive(array $data): array
+    {
+        $result = [];
+        $isList = array_is_list($data);
+        foreach ($data as $key => $value) {
+            if ($value === null) {
+                continue;
             }
+            if (is_array($value)) {
+                $cleaned = $this->stripNullsRecursive($value);
+                if (empty($cleaned)) {
+                    continue;
+                }
+                if ($isList) {
+                    $result[] = $cleaned;
+                } else {
+                    $result[$key] = $cleaned;
+                }
+            } else {
+                if ($isList) {
+                    $result[] = $value;
+                } else {
+                    $result[$key] = $value;
+                }
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Convert an invoice payload (including SDK IPP objects) into a clean JSON-ready array for QBO REST API.
+     */
+    protected function serializeInvoicePayloadForRest(array $payload): array
+    {
+        $raw = $this->serializePayloadForLog($payload);
+        $clean = $this->stripNullsRecursive($raw);
+
+        if (isset($clean['ApplyTaxAfterDiscount']) && is_string($clean['ApplyTaxAfterDiscount'])) {
+            $clean['ApplyTaxAfterDiscount'] = strtolower($clean['ApplyTaxAfterDiscount']) === 'true';
+        }
+
+        if (!empty($clean['Line']) && is_array($clean['Line'])) {
+            foreach ($clean['Line'] as &$line) {
+                if (isset($line['DiscountLineDetail']['PercentBased']) && is_string($line['DiscountLineDetail']['PercentBased'])) {
+                    $line['DiscountLineDetail']['PercentBased'] = strtolower($line['DiscountLineDetail']['PercentBased']) === 'true';
+                }
+            }
+            unset($line);
+        }
+
+        return $clean;
+    }
+
+    /**
+     * Extract a readable error message from a QBO REST JSON (or XML fallback) response body.
+     */
+    protected function extractRestError(array|string|null $body, int $status): string
+    {
+        if (is_array($body)) {
+            $err = $body['Fault']['Error'][0] ?? null;
+            if (is_array($err)) {
+                return (string)($err['Detail'] ?? $err['Message'] ?? json_encode($err));
+            }
+            return json_encode($body) ?: "HTTP {$status}";
+        }
+
+        if (is_string($body) && $body !== '') {
+            $decoded = json_decode($body, true);
+            if (is_array($decoded)) {
+                $err = $decoded['Fault']['Error'][0] ?? null;
+                if (is_array($err)) {
+                    return (string)($err['Detail'] ?? $err['Message'] ?? $body);
+                }
+            }
+            if (preg_match('/<Detail>(.*?)<\/Detail>/i', $body, $m)) {
+                return $m[1];
+            }
+            if (preg_match('/<Message>(.*?)<\/Message>/i', $body, $m)) {
+                return $m[1];
+            }
+            return $body;
+        }
+
+        return "HTTP {$status}";
+    }
+
+    /**
+     * Fetch a QuickBooks Invoice via REST JSON API to bypass SDK IPPInvoice XML reflection crashes
+     * on newer QBO properties such as AllowOnlineAffirmPayment.
+     */
+    protected function qbRestFetchInvoice(string $qbInvoiceId, ?Organization $org = null): object
+    {
+        $targetOrg = $org ?? $this->organization;
+        $accessToken = $this->decryptTokenSafely($targetOrg->qb_access_token, 'access token');
+        $realmId = (string)$targetOrg->qb_realm_id;
+        $url = "{$this->getQbRestBaseUrl()}/v3/company/{$realmId}/invoice/{$qbInvoiceId}";
+
+        $response = Http::withToken($accessToken)
+            ->acceptJson()
+            ->timeout((int)config('quickbooks.timeout', 25))
+            ->get($url, ['minorversion' => 75]);
+
+        if (!$response->successful()) {
+            $msg = $this->extractRestError($response->json() ?? $response->body(), $response->status());
+            throw new \Exception($msg);
+        }
+
+        $decoded = json_decode($response->body(), false);
+        if (!is_object($decoded) || !isset($decoded->Invoice) || !is_object($decoded->Invoice)) {
+            throw new \Exception('QuickBooks REST response did not contain an Invoice object.');
+        }
+
+        return $decoded->Invoice;
+    }
+
+    /**
+     * Create or update a QuickBooks Invoice via REST JSON API to bypass SDK IPPInvoice XML deserialization.
+     */
+    protected function qbRestPostInvoice(array $invoicePayload, ?Organization $org = null): array
+    {
+        $targetOrg = $org ?? $this->organization;
+        $accessToken = $this->decryptTokenSafely($targetOrg->qb_access_token, 'access token');
+        $realmId = (string)$targetOrg->qb_realm_id;
+        $url = "{$this->getQbRestBaseUrl()}/v3/company/{$realmId}/invoice?minorversion=75";
+        $body = $this->serializeInvoicePayloadForRest($invoicePayload);
+
+        $response = Http::withToken($accessToken)
+            ->acceptJson()
+            ->asJson()
+            ->timeout((int)config('quickbooks.timeout', 25))
+            ->post($url, $body);
+
+        $rawBody = $response->body();
+
+        if (!$response->successful()) {
+            return [
+                'invoice' => null,
+                'raw_body' => $rawBody,
+                'error' => $this->extractRestError($response->json() ?? $rawBody, $response->status()),
+            ];
+        }
+
+        $decoded = json_decode($rawBody, false);
+        if (!is_object($decoded) || !isset($decoded->Invoice) || !is_object($decoded->Invoice)) {
+            return [
+                'invoice' => null,
+                'raw_body' => $rawBody,
+                'error' => 'QuickBooks REST response did not contain an Invoice object.',
+            ];
+        }
+
+        return [
+            'invoice' => $decoded->Invoice,
+            'raw_body' => $rawBody,
+            'error' => null,
+        ];
+    }
+
+    /**
+     * Convert an invoice payload (including SDK IPP objects) into a JSON-safe array for logging.
+     */
+    protected function serializePayloadForLog(array $payload): array
+    {
+        $encoded = json_encode($payload);
+        if ($encoded === false) {
+            return [];
+        }
+        $decoded = json_decode($encoded, true);
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Fetch and cache active QuickBooks TaxCodes for the current organization/realm.
+     */
+    protected function getActiveTaxCodes($dataService, \App\Models\Invoice $invoice): array
+    {
+        $orgCacheId = $this->organization?->id ?? ($invoice->organization_id ?? 'default');
+        $realmKey = $this->organization?->qb_realm_id ?? 'default';
+        $cacheKey = "qb_tax_codes_{$orgCacheId}_{$realmKey}";
+
+        $taxCodes = Cache::get($cacheKey);
+        if (!empty($taxCodes) && is_array($taxCodes)) {
+            return $taxCodes;
         }
 
         try {
-            $orgCacheId = $this->organization?->id ?? ($invoice->organization_id ?? 'default');
-            $realmKey = $this->organization?->qb_realm_id ?? 'default';
-            $cacheKey = "qb_tax_codes_{$orgCacheId}_{$realmKey}";
+            $queried = $this->callReadWithRetry(
+                fn() => $dataService->Query("SELECT * FROM TaxCode WHERE Active = true"),
+                'Query(TaxCode)'
+            );
+            if (!empty($queried) && is_array($queried)) {
+                Cache::put($cacheKey, $queried, 3600);
+                return $queried;
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Failed to search QB TaxCode: ' . $e->getMessage());
+        }
 
-            $taxCodes = Cache::get($cacheKey);
-            if (empty($taxCodes)) {
-                $queried = $this->callReadWithRetry(
-                    fn() => $dataService->Query("SELECT * FROM TaxCode WHERE Active = true"),
-                    'Query(TaxCode)'
+        return [];
+    }
+
+    /**
+     * Fetch and cache active QuickBooks TaxRates for the current organization/realm.
+     */
+    protected function getActiveTaxRates($dataService, \App\Models\Invoice $invoice): array
+    {
+        $orgCacheId = $this->organization?->id ?? ($invoice->organization_id ?? 'default');
+        $realmKey = $this->organization?->qb_realm_id ?? 'default';
+        $cacheKey = "qb_tax_rates_{$orgCacheId}_{$realmKey}";
+
+        $taxRates = Cache::get($cacheKey);
+        if (!empty($taxRates) && is_array($taxRates)) {
+            return $taxRates;
+        }
+
+        try {
+            $queried = $this->callReadWithRetry(
+                fn() => $dataService->Query("SELECT * FROM TaxRate WHERE Active = true"),
+                'Query(TaxRate)'
+            );
+            if (!empty($queried) && is_array($queried)) {
+                Cache::put($cacheKey, $queried, 3600);
+                return $queried;
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Failed to search QB TaxRate: ' . $e->getMessage());
+        }
+
+        return [];
+    }
+
+    /**
+     * Extract string TaxRateRef IDs from a QB TaxCode's SalesTaxRateList.
+     */
+    protected function extractSalesTaxRateIds(object $tc): array
+    {
+        $rateList = $tc->SalesTaxRateList ?? null;
+        if (empty($rateList)) {
+            return [];
+        }
+
+        $details = is_object($rateList)
+            ? ($rateList->TaxRateDetail ?? null)
+            : (is_array($rateList) ? ($rateList['TaxRateDetail'] ?? null) : null);
+
+        if (empty($details)) {
+            return [];
+        }
+
+        if (!is_array($details)) {
+            $details = [$details];
+        }
+
+        $ids = [];
+        foreach ($details as $d) {
+            $ref = is_object($d)
+                ? ($d->TaxRateRef ?? null)
+                : (is_array($d) ? ($d['TaxRateRef'] ?? null) : null);
+            $val = is_object($ref)
+                ? ($ref->value ?? null)
+                : (is_array($ref) ? ($ref['value'] ?? null) : (is_string($ref) ? $ref : null));
+            if ($val !== null && $val !== '') {
+                $ids[] = (string)$val;
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Summarize active QuickBooks TaxCodes for failure diagnostics in QbSyncLog.
+     */
+    protected function summarizeAvailableTaxCodes($dataService, \App\Models\Invoice $invoice): array
+    {
+        $taxCodes = $this->getActiveTaxCodes($dataService, $invoice);
+        $summary = [];
+        foreach ($taxCodes as $tc) {
+            if (!is_object($tc)) {
+                continue;
+            }
+            $summary[] = [
+                'id' => (string)($tc->Id ?? ''),
+                'name' => (string)($tc->Name ?? ''),
+                'taxable' => $tc->Taxable ?? null,
+                'sales_rates' => $this->countTaxRateDetails($tc->SalesTaxRateList ?? null),
+                'purchase_rates' => $this->countTaxRateDetails($tc->PurchaseTaxRateList ?? null),
+            ];
+        }
+        return $summary;
+    }
+
+    /**
+     * Return false for purchase-only or zero-rate adjustment/instalment TaxCodes in QBO Canada.
+     */
+    protected function isSalesTaxCode(object $tc): bool
+    {
+        $hasSalesProp = property_exists($tc, 'SalesTaxRateList');
+        $hasPurchaseProp = property_exists($tc, 'PurchaseTaxRateList');
+
+        if (!$hasSalesProp && !$hasPurchaseProp) {
+            return true;
+        }
+
+        if ($hasSalesProp) {
+            return $this->countTaxRateDetails($tc->SalesTaxRateList ?? null) > 0;
+        }
+
+        $purchaseCount = $this->countTaxRateDetails($tc->PurchaseTaxRateList ?? null);
+        return $purchaseCount === 0;
+    }
+
+    /**
+     * Count sales tax rates attached to a QB TaxCode.
+     */
+    protected function countSalesTaxRates(object $tc): int
+    {
+        return $this->countTaxRateDetails($tc->SalesTaxRateList ?? null);
+    }
+
+    /**
+     * Count TaxRateDetail entries in a QB SalesTaxRateList / PurchaseTaxRateList.
+     */
+    protected function countTaxRateDetails($rateList): int
+    {
+        if (empty($rateList)) {
+            return 0;
+        }
+        $details = is_object($rateList)
+            ? ($rateList->TaxRateDetail ?? null)
+            : (is_array($rateList) ? ($rateList['TaxRateDetail'] ?? null) : null);
+        if (empty($details)) {
+            return 0;
+        }
+        return is_array($details) ? count($details) : 1;
+    }
+
+    /**
+     * Determine which tax names (e.g. ['GST'], ['GST', 'PST'], ['HST'], or []) apply to an invoice line item.
+     */
+    protected function resolveDesiredTaxNamesForItem(\App\Models\Invoice $invoice, \App\Models\InvoiceItem $item, ?Organization $org = null): array
+    {
+        $invoiceTaxNames = (!empty($invoice->tax_details) && is_array($invoice->tax_details))
+            ? array_keys($invoice->tax_details)
+            : [];
+
+        $gstEnabled = null;
+        $pstEnabled = null;
+
+        if ($item->gst_enabled !== null || $item->pst_enabled !== null) {
+            $gstEnabled = (bool)($item->gst_enabled ?? false);
+            $pstEnabled = (bool)($item->pst_enabled ?? false);
+        } elseif ((float)($item->gst_amount ?? 0) > 0 || (float)($item->pst_amount ?? 0) > 0) {
+            $gstEnabled = (float)($item->gst_amount ?? 0) > 0;
+            $pstEnabled = (float)($item->pst_amount ?? 0) > 0;
+        } elseif ($item->orderService?->service && ($item->orderService->service->gst_enabled !== null || $item->orderService->service->pst_enabled !== null)) {
+            $service = $item->orderService->service;
+            try {
+                [$gstEnabled, $pstEnabled] = \App\Http\Controllers\Api\InvoiceController::resolveServiceTaxFlags(
+                    $service,
+                    $org?->id ?? $invoice->organization_id
                 );
-                if (!empty($queried) && is_array($queried)) {
-                    $taxCodes = $queried;
-                    Cache::put($cacheKey, $taxCodes, 3600);
+            } catch (\Throwable $e) {
+                $gstEnabled = (bool)($service->gst_enabled ?? true);
+                $pstEnabled = (bool)($service->pst_enabled ?? false);
+            }
+        } else {
+            return (float)($invoice->tax_amount ?? 0) > 0 ? $invoiceTaxNames : [];
+        }
+
+        $upperNames = array_map('strtoupper', $invoiceTaxNames);
+
+        if (in_array('HST', $upperNames, true)) {
+            return $gstEnabled ? ['HST'] : [];
+        }
+
+        $provTaxName = 'PST';
+        if (in_array('QST', $upperNames, true)) {
+            $provTaxName = 'QST';
+        } elseif (in_array('RST', $upperNames, true)) {
+            $provTaxName = 'RST';
+        }
+
+        $desired = [];
+        if ($gstEnabled) {
+            $desired[] = 'GST';
+        }
+        if ($pstEnabled) {
+            $desired[] = $provTaxName;
+        }
+
+        return $desired;
+    }
+
+    /**
+     * Resolve a valid, sales-usable QuickBooks TaxCode ID for the desired tax names.
+     */
+    protected function resolveTaxCodeForTaxNames($dataService, \App\Models\Invoice $invoice, array $desiredTaxNames, bool $isUSCompany = false): ?string
+    {
+        if ($isUSCompany) {
+            return !empty($desiredTaxNames) ? 'TAX' : 'NON';
+        }
+
+        $taxCodes = $this->getActiveTaxCodes($dataService, $invoice);
+        $activeIds = [];
+        foreach ($taxCodes as $tc) {
+            if (isset($tc->Id)) {
+                $activeIds[(string)$tc->Id] = true;
+            }
+        }
+
+        $orgUuid = $invoice->order?->organization?->uuid ?? null;
+        if ($orgUuid) {
+            try {
+                $mappings = \App\Models\Setting::where('org_id', $orgUuid)
+                    ->where('key', 'quickbooks_tax_mappings')
+                    ->first();
+
+                if ($mappings && is_array($mappings->value)) {
+                    $lookupKeys = empty($desiredTaxNames)
+                        ? ['EXEMPT']
+                        : array_values(array_unique([
+                            implode('/', $desiredTaxNames),
+                            count($desiredTaxNames) === 1 ? $desiredTaxNames[0] : implode('/', $desiredTaxNames),
+                        ]));
+
+                    foreach ($lookupKeys as $key) {
+                        if (isset($mappings->value[$key])) {
+                            $mappedId = (string)$mappings->value[$key];
+                            if (empty($activeIds) || isset($activeIds[$mappedId])) {
+                                return $mappedId;
+                            }
+                            Log::warning('Mapped QB TaxCode ID not found in active TaxCodes for current realm; falling back to auto-match.', [
+                                'key' => $key,
+                                'mapped_tax_code_id' => $mappedId,
+                                'org_uuid' => $orgUuid,
+                            ]);
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Failed to read quickbooks_tax_mappings setting: ' . $e->getMessage());
+            }
+        }
+
+        if (empty($taxCodes)) {
+            return null;
+        }
+
+        $salesTaxCodes = array_values(array_filter($taxCodes, fn($tc) => is_object($tc) && $this->isSalesTaxCode($tc)));
+
+        // Exempt / zero-tax line (search sales codes first, then all active codes in case exempt has empty SalesTaxRateList)
+        if (empty($desiredTaxNames)) {
+            $exemptCandidates = array_merge($salesTaxCodes, array_values(array_filter($taxCodes, 'is_object')));
+            foreach ($exemptCandidates as $tc) {
+                $name = (string)($tc->Name ?? '');
+                if (preg_match('/exempt|out of scope|zero|non-tax|no tax/i', $name)) {
+                    return (string)$tc->Id;
+                }
+            }
+            foreach ($exemptCandidates as $tc) {
+                if (isset($tc->Taxable) && ($tc->Taxable === false || $tc->Taxable === 'false' || $tc->Taxable === 0 || $tc->Taxable === '0')) {
+                    return (string)$tc->Id;
+                }
+            }
+            return null;
+        }
+
+        if (empty($salesTaxCodes)) {
+            return null;
+        }
+
+        // Combined tax (e.g. GST + PST)
+        if (count($desiredTaxNames) > 1) {
+            // Pass 1: Sales TaxCode whose Name contains all desired tax names
+            foreach ($salesTaxCodes as $tc) {
+                $name = (string)($tc->Name ?? '');
+                $allMatch = true;
+                foreach ($desiredTaxNames as $tName) {
+                    if (stripos($name, $tName) === false) {
+                        $allMatch = false;
+                        break;
+                    }
+                }
+                if ($allMatch) {
+                    return (string)$tc->Id;
                 }
             }
 
-            // Validate mapped TaxCode ID against the currently connected QuickBooks company
-            // so a stale sandbox mapping never causes a tax calculation error after switching realms.
-            if ($mappedTaxCodeId) {
-                $existsInCurrentRealm = false;
-                if (!empty($taxCodes) && is_array($taxCodes)) {
-                    foreach ($taxCodes as $tc) {
-                        if ((string)($tc->Id ?? '') === $mappedTaxCodeId) {
-                            $existsInCurrentRealm = true;
+            // Pass 2: Match by SalesTaxRateList + active TaxRate names/descriptions or rate percentages
+            $taxRates = $this->getActiveTaxRates($dataService, $invoice);
+            if (!empty($taxRates)) {
+                $taxRateMap = [];
+                foreach ($taxRates as $tr) {
+                    if (is_object($tr) && isset($tr->Id)) {
+                        $taxRateMap[(string)$tr->Id] = $tr;
+                    }
+                }
+
+                $expectedRates = [];
+                if (!empty($invoice->tax_details) && is_array($invoice->tax_details)) {
+                    foreach ($desiredTaxNames as $tName) {
+                        foreach ($invoice->tax_details as $dKey => $dInfo) {
+                            if (strcasecmp((string)$dKey, $tName) === 0 && isset($dInfo['rate'])) {
+                                $expectedRates[] = (float)$dInfo['rate'];
+                                break;
+                            }
+                        }
+                    }
+                }
+                sort($expectedRates);
+
+                foreach ($salesTaxCodes as $tc) {
+                    $rateIds = $this->extractSalesTaxRateIds($tc);
+                    if (count($rateIds) !== count($desiredTaxNames)) {
+                        continue;
+                    }
+
+                    $resolvedRates = [];
+                    $combinedRateText = '';
+                    $rateValues = [];
+                    foreach ($rateIds as $rId) {
+                        if (!isset($taxRateMap[$rId])) {
+                            continue;
+                        }
+                        $tr = $taxRateMap[$rId];
+                        $resolvedRates[] = $tr;
+                        $combinedRateText .= ' ' . (string)($tr->Name ?? '') . ' ' . (string)($tr->Description ?? '');
+                        if (isset($tr->RateValue)) {
+                            $rateValues[] = (float)$tr->RateValue;
+                        }
+                    }
+
+                    if (count($resolvedRates) !== count($desiredTaxNames)) {
+                        continue;
+                    }
+
+                    // Check if all desired tax names appear across the TaxRates' names/descriptions
+                    $namesMatch = true;
+                    foreach ($desiredTaxNames as $tName) {
+                        if (stripos($combinedRateText, $tName) === false) {
+                            $namesMatch = false;
+                            break;
+                        }
+                    }
+                    if ($namesMatch) {
+                        return (string)$tc->Id;
+                    }
+
+                    // Or check if sorted RateValues match expected percentages from invoice tax_details
+                    if (count($expectedRates) === count($desiredTaxNames) && count($rateValues) === count($desiredTaxNames)) {
+                        sort($rateValues);
+                        $percentagesMatch = true;
+                        for ($i = 0; $i < count($expectedRates); $i++) {
+                            if (abs($rateValues[$i] - $expectedRates[$i]) >= 0.01) {
+                                $percentagesMatch = false;
+                                break;
+                            }
+                        }
+                        if ($percentagesMatch) {
+                            return (string)$tc->Id;
+                        }
+                    }
+                }
+            }
+
+            // Pass 3: Safe fallback to primary tax (e.g. GST) so taxable lines never get TaxCodeRef = null
+            Log::warning('No combined QB TaxCode matched; falling back to primary tax code so line is not left untaxed.', [
+                'invoice_id' => $invoice->id,
+                'desired_tax_names' => $desiredTaxNames,
+                'available_sales_tax_codes' => array_map(fn($tc) => [
+                    'id' => (string)($tc->Id ?? ''),
+                    'name' => (string)($tc->Name ?? ''),
+                    'sales_rate_ids' => $this->extractSalesTaxRateIds($tc),
+                ], $salesTaxCodes),
+            ]);
+
+            return $this->resolveTaxCodeForTaxNames($dataService, $invoice, [$desiredTaxNames[0]], false);
+        }
+
+        // Single tax (e.g. GST only)
+        if (count($desiredTaxNames) === 1) {
+            $target = strtoupper($desiredTaxNames[0]);
+            $otherKeywords = array_values(array_diff(['GST', 'PST', 'HST', 'QST', 'RST'], [$target]));
+
+            // Pass 1: strict single-tax match excluding combined codes like GST/PST
+            $strictMatches = [];
+            foreach ($salesTaxCodes as $tc) {
+                $name = (string)($tc->Name ?? '');
+                if (stripos($name, $target) === false) {
+                    continue;
+                }
+                $containsOther = false;
+                foreach ($otherKeywords as $other) {
+                    if (stripos($name, $other) !== false) {
+                        $containsOther = true;
+                        break;
+                    }
+                }
+                if (!$containsOther) {
+                    $strictMatches[] = $tc;
+                }
+            }
+
+            if (!empty($strictMatches)) {
+                foreach ($strictMatches as $tc) {
+                    if (strcasecmp(trim((string)($tc->Name ?? '')), $target) === 0) {
+                        return (string)$tc->Id;
+                    }
+                }
+                foreach ($strictMatches as $tc) {
+                    if ($this->countSalesTaxRates($tc) === 1) {
+                        return (string)$tc->Id;
+                    }
+                }
+                return (string)$strictMatches[0]->Id;
+            }
+
+            // Pass 2: Match by SalesTaxRateList + active TaxRate name/description or rate percentage
+            // (handles short QBO Canada codes like "G" with a single 5% GST sales TaxRate)
+            $taxRates = $this->getActiveTaxRates($dataService, $invoice);
+            if (!empty($taxRates)) {
+                $taxRateMap = [];
+                foreach ($taxRates as $tr) {
+                    if (is_object($tr) && isset($tr->Id)) {
+                        $taxRateMap[(string)$tr->Id] = $tr;
+                    }
+                }
+
+                $expectedRate = null;
+                if (!empty($invoice->tax_details) && is_array($invoice->tax_details)) {
+                    foreach ($invoice->tax_details as $dKey => $dInfo) {
+                        if (strcasecmp((string)$dKey, $target) === 0 && isset($dInfo['rate'])) {
+                            $expectedRate = (float)$dInfo['rate'];
                             break;
                         }
                     }
                 }
-                if ($existsInCurrentRealm || empty($taxCodes)) {
-                    return $mappedTaxCodeId;
-                }
-                Log::warning('Mapped QB TaxCode ID not found in active TaxCodes for current realm; falling back to auto-match.', [
-                    'mapped_tax_code_id' => $mappedTaxCodeId,
-                    'realm_id' => $realmKey,
-                    'tax_names' => $taxNames,
-                ]);
-            }
 
-            if (!empty($taxCodes) && is_array($taxCodes)) {
-                if (count($taxNames) > 1) {
-                    foreach ($taxCodes as $tc) {
-                        $allMatch = true;
-                        foreach ($taxNames as $tName) {
-                            if (stripos($tc->Name, $tName) === false) {
-                                $allMatch = false;
+                foreach ($salesTaxCodes as $tc) {
+                    $rateIds = $this->extractSalesTaxRateIds($tc);
+                    if (count($rateIds) !== 1 || !isset($taxRateMap[$rateIds[0]])) {
+                        continue;
+                    }
+                    $tr = $taxRateMap[$rateIds[0]];
+                    $rateText = (string)($tr->Name ?? '') . ' ' . (string)($tr->Description ?? '');
+
+                    $nameMatches = stripos($rateText, $target) !== false;
+                    if ($nameMatches) {
+                        foreach ($otherKeywords as $other) {
+                            if (stripos($rateText, $other) !== false) {
+                                $nameMatches = false;
                                 break;
                             }
                         }
-                        if ($allMatch) {
-                            return (string)$tc->Id;
-                        }
                     }
-                }
-
-                if ($primaryTaxName) {
-                    foreach ($taxCodes as $tc) {
-                        if (stripos($tc->Name, $primaryTaxName) !== false) {
-                            return (string)$tc->Id;
-                        }
+                    if ($nameMatches) {
+                        return (string)$tc->Id;
                     }
-                }
 
-                foreach ($taxCodes as $tc) {
-                    if (strcasecmp($tc->Name, 'TAX') === 0) {
+                    if ($expectedRate !== null && isset($tr->RateValue) && abs((float)$tr->RateValue - $expectedRate) < 0.01) {
                         return (string)$tc->Id;
                     }
                 }
             }
-        } catch (\Exception $e) {
-            Log::warning('Failed to search QB TaxCode: ' . $e->getMessage());
+
+            // Pass 3: fallback to any sales-usable code containing the tax name
+            foreach ($salesTaxCodes as $tc) {
+                if (stripos((string)($tc->Name ?? ''), $target) !== false) {
+                    return (string)$tc->Id;
+                }
+            }
+        }
+
+        foreach ($salesTaxCodes as $tc) {
+            if (strcasecmp((string)($tc->Name ?? ''), 'TAX') === 0) {
+                return (string)$tc->Id;
+            }
         }
 
         return null;
+    }
+
+    /**
+     * ✅ NEW: Resolve QuickBooks TaxCode ID from Invoice tax_details
+     */
+    protected function resolveTaxCodeId($dataService, \App\Models\Invoice $invoice, bool $isUSCompany = false): ?string
+    {
+        if (empty($invoice->tax_details) || !is_array($invoice->tax_details)) {
+            return null;
+        }
+
+        return $this->resolveTaxCodeForTaxNames($dataService, $invoice, array_keys($invoice->tax_details), $isUSCompany);
     }
 
     /**
@@ -1745,12 +2492,21 @@ class QuickBooksService
             $cmLine->SalesItemLineDetail = $cmSalesDetail;
             $creditMemoObj->Line = [$cmLine];
 
+            $log->update([
+                'payload' => $this->serializePayloadForLog((array)$creditMemoObj),
+            ]);
+
             $qbCreditMemo = $dataService->Add($creditMemoObj);
 
             if (!$qbCreditMemo || $qbCreditMemo instanceof \Exception) {
-                $error = $dataService->getLastError();
+                $rawBody = $this->getLastErrorResponseBody($dataService);
+                if (!empty($rawBody)) {
+                    $log->update([
+                        'response' => ['raw_error' => $rawBody],
+                    ]);
+                }
                 $sdkMsg = ($qbCreditMemo instanceof \Exception) ? $qbCreditMemo->getMessage() : null;
-                throw new \Exception('QB CreditMemo creation failed: ' . ($sdkMsg ?? $error?->getResponseBody() ?? 'Unknown'));
+                throw new \Exception('QB CreditMemo creation failed: ' . ($sdkMsg ?? $rawBody ?? 'Unknown'));
             }
 
             $log->update([
@@ -1866,9 +2622,9 @@ class QuickBooksService
             $qbBill = $dataService->Add($billObj);
 
             if (!$qbBill || $qbBill instanceof \Exception) {
-                $error = $dataService->getLastError();
+                $rawBody = $this->getLastErrorResponseBody($dataService);
                 $sdkMsg = ($qbBill instanceof \Exception) ? $qbBill->getMessage() : null;
-                throw new \Exception('QB Bill creation failed: ' . ($sdkMsg ?? $error?->getResponseBody() ?? 'Unknown'));
+                throw new \Exception('QB Bill creation failed: ' . ($sdkMsg ?? $rawBody ?? 'Unknown'));
             }
 
             $vInvoice->update([
@@ -1974,9 +2730,9 @@ class QuickBooksService
             $qbBillPayment = $dataService->Add($billPaymentObj);
 
             if (!$qbBillPayment || $qbBillPayment instanceof \Exception) {
-                $error = $dataService->getLastError();
+                $rawBody = $this->getLastErrorResponseBody($dataService);
                 $sdkMsg = ($qbBillPayment instanceof \Exception) ? $qbBillPayment->getMessage() : null;
-                throw new \Exception('QB BillPayment failed: ' . ($sdkMsg ?? $error?->getResponseBody() ?? 'Unknown'));
+                throw new \Exception('QB BillPayment failed: ' . ($sdkMsg ?? $rawBody ?? 'Unknown'));
             }
 
             $vInvoice->update([
@@ -2550,9 +3306,9 @@ class QuickBooksService
         $invoice = $dataService->Add($invoiceObj);
 
         if (!$invoice || $invoice instanceof \Exception) {
-            $error = $dataService->getLastError();
+            $rawBody = $this->getLastErrorResponseBody($dataService);
             $sdkMsg = ($invoice instanceof \Exception) ? $invoice->getMessage() : null;
-            throw new \Exception('QB invoice creation failed: ' . ($sdkMsg ?? $error?->getResponseBody() ?? 'Unknown'));
+            throw new \Exception('QB invoice creation failed: ' . ($sdkMsg ?? $rawBody ?? 'Unknown'));
         }
 
         return $invoice;

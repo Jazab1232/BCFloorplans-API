@@ -76,12 +76,33 @@ class LegacyAnnouncementTest extends TestCase
     public function test_template_seeding_preview_conditional_and_test_email(): void
     {
         Mail::fake();
+
+        // Seed whitelabel domains (actual schema has NO is_primary column)
+        DB::table('organization_domains')->insert([
+            [
+                'organization_id' => $this->org->id,
+                'domain' => 'agent.bcfloorplans.test',
+                'portal_type' => 'agent',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'organization_id' => $this->org->id,
+                'domain' => 'vendor.bcfloorplans.test',
+                'portal_type' => 'vendor',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+        ]);
+
         $service = app(LegacyAnnouncementService::class);
 
         $data = $service->getTemplatesAndAudienceStats($this->org->id);
         $this->assertEquals(6, $data['stats']['agents_migrated']);
         $this->assertNotEmpty($data['templates']['agents']['subject']);
         $this->assertNotEmpty($data['templates']['vendors']['subject']);
+        $this->assertEquals('https://agent.bcfloorplans.test', $data['organization']['portal_url']);
+        $this->assertEquals('https://vendor.bcfloorplans.test', $service->resolvePortalBaseUrl($this->org, null, 'vendors'));
 
         // Save custom template with conditional password branch
         $saved = $service->saveTemplate(

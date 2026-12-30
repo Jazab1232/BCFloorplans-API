@@ -967,4 +967,95 @@ class QuickBooksController extends Controller
             ], 500);
         }
     }
+
+    /**
+     * Sync or re-sync a specific invoice directly with QuickBooks (creates or updates in place).
+     */
+    public function resyncInvoice(Request $request, string $uuid): JsonResponse
+    {
+        @set_time_limit(300);
+
+        try {
+            $orgId = app()->bound('current_organization_id') ? app('current_organization_id') : null;
+            $user = Auth::user();
+            if ($orgId === null && $user) {
+                $orgId = $user->organization_id ?? $user->organization?->id;
+            }
+
+            $query = Invoice::with([
+                'order.property',
+                'order.organization',
+                'order.services.service',
+                'items.orderService.service',
+                'agent',
+            ]);
+
+            if (is_numeric($uuid)) {
+                $query->where('id', (int) $uuid);
+            } else {
+                $query->where('uuid', $uuid);
+            }
+
+            if ($orgId) {
+                $query->where('organization_id', $orgId);
+            }
+
+            $invoice = $query->first();
+            if (!$invoice) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Invoice not found.',
+                ], 404);
+            }
+
+            $status = strtolower((string) ($invoice->status ?? ''));
+            if ((float) ($invoice->paid_amount ?? 0) <= 0 && !in_array($status, ['paid', 'partially_paid', 'partial_paid', 'partially_refunded', 'partial_refunded'], true)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Only paid or partially paid invoices can be synced to QuickBooks.',
+                ], 422);
+            }
+
+            if ($request->boolean('refresh_tax_cache', true)) {
+                $org = $invoice->organization
+                    ?? $invoice->order?->organization
+                    ?? ($invoice->organization_id ? \App\Models\Organization::find($invoice->organization_id) : null);
+                $this->quickBooksService->clearCompanyMetadataCache($org);
+            }
+
+            $result = $this->quickBooksService->syncInvoiceToQB($invoice);
+
+            if ($result === null) {
+                $latestLog = \App\Models\QbSyncLog::where('entity_type', 'invoice')
+                    ->where('entity_id', $invoice->id)
+                    ->where('status', 'failed')
+                    ->latest('id')
+                    ->first();
+
+                return response()->json([
+                    'success' => false,
+                    'message' => $latestLog?->error_message ?? 'QuickBooks sync failed — check QB Sync Logs for details.',
+                ], 422);
+            }
+
+            $invoice->refresh();
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Invoice synced with QuickBooks successfully.',
+                'data' => [
+                    'invoice_id' => $result['invoice_id'] ?? $invoice->quickbooks_invoice_id,
+                    'payment_id' => $result['payment_id'] ?? null,
+                    'doc_number' => $result['doc_number'] ?? $invoice->invoice_number,
+                    'quickbooks_invoice_id' => $invoice->quickbooks_invoice_id,
+                    'quickbooks_synced_at' => $invoice->quickbooks_synced_at,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to sync invoice with QuickBooks: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
 }
