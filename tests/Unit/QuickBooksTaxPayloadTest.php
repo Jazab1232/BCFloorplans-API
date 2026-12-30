@@ -161,22 +161,457 @@ class QuickBooksTaxPayloadTest extends TestCase
         $method->setAccessible(true);
         $payload = $method->invoke($service, $ds, $invoice, $org, '66');
 
-        // Native Canadian tax structure assertions
+        // Native Canadian GTM tax structure assertions:
+        // TxnTaxDetail is omitted when per-line TaxCodeRef is set so QBO Canada calculates tax natively.
         $this->assertSame('TaxExcluded', $payload['GlobalTaxCalculation']);
         $this->assertSame('true', $payload['ApplyTaxAfterDiscount']);
-        $this->assertSame(63.62, $payload['TxnTaxDetail']['TotalTax']);
-        $this->assertSame('4', $payload['TxnTaxDetail']['TxnTaxCodeRef']['value']);
-        $this->assertCount(2, $payload['TxnTaxDetail']['TaxLine']);
-        $this->assertSame(47.97, $payload['TxnTaxDetail']['TaxLine'][0]['Amount']);
-        $this->assertSame(15.65, $payload['TxnTaxDetail']['TaxLine'][1]['Amount']);
+        $this->assertArrayNotHasKey('TxnTaxDetail', $payload);
 
         // Ensure lines contain 2 service lines + 1 native discount (NO 'Sales Tax' line item!)
         $this->assertCount(3, $payload['Line']);
         $this->assertSame('SalesItemLineDetail', $payload['Line'][0]->DetailType);
         $this->assertSame('4', $payload['Line'][0]->SalesItemLineDetail->TaxCodeRef->value);
         $this->assertSame('SalesItemLineDetail', $payload['Line'][1]->DetailType);
+        $this->assertSame('4', $payload['Line'][1]->SalesItemLineDetail->TaxCodeRef->value);
         $this->assertSame('DiscountLineDetail', $payload['Line'][2]->DetailType);
         $this->assertSame(76.95, $payload['Line'][2]->Amount);
+    }
+
+    public function test_canadian_mixed_gst_and_pst_invoice_assigns_per_line_tax_codes_and_excludes_purchase_codes(): void
+    {
+        $org = new Organization(['qb_realm_id' => 'realm-ca-bc-600']);
+        $org->id = 15;
+
+        $property = new Property(['address' => '841 Cherry Street, New Westminster, BC']);
+        $agent = new Agent(['first_name' => 'Todd', 'last_name' => 'Conner']);
+        $order = new Order(['id' => 365, 'organization_id' => $org->id]);
+        $order->setRelation('property', $property);
+        $order->setRelation('organization', $org);
+
+        $makeItem = function (string $name, float $amount, bool $gst, bool $pst, string $qbId, int $svcId): InvoiceItem {
+            $svc = new Service(['name' => $name, 'price' => $amount]);
+            $svc->id = $svcId;
+            $svc->quickbooks_item_id = $qbId;
+
+            $os = new OrderService();
+            $os->setRelation('service', $svc);
+
+            $item = new InvoiceItem([
+                'description' => $name,
+                'quantity' => 1,
+                'unit_price' => $amount,
+                'amount' => $amount,
+                'gst_enabled' => $gst,
+                'pst_enabled' => $pst,
+            ]);
+            $item->setRelation('orderService', $os);
+            Cache::put("qb_item_verified_v2_realm-ca-bc-600_{$svcId}_{$qbId}", true, 3600);
+            return $item;
+        };
+
+        $invoice = new Invoice([
+            'id' => 600,
+            'organization_id' => $org->id,
+            'order_id' => 365,
+            'invoice_number' => 'INV-BCFLOORPLANS-2026-00056',
+            'subtotal' => 540.17,
+            'tax_amount' => 30.40,
+            'total' => 570.57,
+            'tax_details' => [
+                'GST' => ['rate' => 5, 'amount' => 27.01],
+                'PST' => ['rate' => 7, 'amount' => 3.39],
+            ],
+        ]);
+        $invoice->setRelation('organization', $org);
+        $invoice->setRelation('order', $order);
+        $invoice->setRelation('agent', $agent);
+        $invoice->setRelation('items', new Collection([
+            $makeItem('Matterport', 180.00, true, false, '237', 86),
+            $makeItem('Feature Sheets', 57.00, true, true, '236', 98),
+            $makeItem('Other Areas (293 sq ft) - 2D Floor Plans', 0.00, true, false, '238', 27),
+            $makeItem('2D Floor Plans', 236.50, true, false, '238', 27),
+            $makeItem('HDR Still Photos', 162.00, true, false, '239', 20),
+            new InvoiceItem([
+                'description' => 'Agent Discount: Family Discount (15%)',
+                'quantity' => 1,
+                'unit_price' => -95.33,
+                'amount' => -95.33,
+            ]),
+        ]));
+
+        $taxCodes = [
+            // Purchase-only GST code must be ignored
+            (object)[
+                'Id' => '10',
+                'Name' => 'GST',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[],
+                'PurchaseTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '91']]],
+                ],
+            ],
+            // Combined BC GST/PST Sales TaxCode
+            (object)[
+                'Id' => '11',
+                'Name' => 'GST/PST BC',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [
+                        (object)['TaxRateRef' => (object)['value' => '92']],
+                        (object)['TaxRateRef' => (object)['value' => '93']],
+                    ],
+                ],
+            ],
+            // Single-rate Sales GST TaxCode
+            (object)[
+                'Id' => '12',
+                'Name' => 'GST',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '92']]],
+                ],
+            ],
+            // Exempt Sales TaxCode
+            (object)[
+                'Id' => '13',
+                'Name' => 'Exempt',
+                'Taxable' => 'false',
+                'SalesTaxRateList' => (object)[],
+            ],
+        ];
+
+        $ds = $this->makeStubDataService('CA', true, $taxCodes);
+
+        $service = new QuickBooksService();
+        $ref = new \ReflectionProperty(QuickBooksService::class, 'organization');
+        $ref->setAccessible(true);
+        $ref->setValue($service, $org);
+
+        $method = new ReflectionMethod(QuickBooksService::class, 'prepareInvoicePayload');
+        $method->setAccessible(true);
+        $payload = $method->invoke($service, $ds, $invoice, $org, '42');
+
+        $this->assertSame('TaxExcluded', $payload['GlobalTaxCalculation']);
+        $this->assertSame('true', $payload['ApplyTaxAfterDiscount']);
+        $this->assertArrayNotHasKey('TxnTaxDetail', $payload);
+
+        $this->assertCount(6, $payload['Line']);
+        // Matterport -> GST (12)
+        $this->assertSame('12', $payload['Line'][0]->SalesItemLineDetail->TaxCodeRef->value);
+        // Feature Sheets -> GST/PST BC (11)
+        $this->assertSame('11', $payload['Line'][1]->SalesItemLineDetail->TaxCodeRef->value);
+        // Other Areas -> GST (12)
+        $this->assertSame('12', $payload['Line'][2]->SalesItemLineDetail->TaxCodeRef->value);
+        // 2D Floor Plans -> GST (12)
+        $this->assertSame('12', $payload['Line'][3]->SalesItemLineDetail->TaxCodeRef->value);
+        // HDR Still Photos -> GST (12)
+        $this->assertSame('12', $payload['Line'][4]->SalesItemLineDetail->TaxCodeRef->value);
+        // Discount line
+        $this->assertSame('DiscountLineDetail', $payload['Line'][5]->DetailType);
+        $this->assertSame(95.33, $payload['Line'][5]->Amount);
+    }
+
+    public function test_canadian_combined_tax_code_matches_by_sales_tax_rates_when_name_lacks_gst_pst(): void
+    {
+        $org = new Organization(['qb_realm_id' => 'realm-ca-bc-rates']);
+        $org->id = 16;
+
+        $property = new Property(['address' => '841 Cherry Street, New Westminster, BC']);
+        $agent = new Agent(['first_name' => 'Todd', 'last_name' => 'Conner']);
+        $order = new Order(['id' => 365, 'organization_id' => $org->id]);
+        $order->setRelation('property', $property);
+        $order->setRelation('organization', $org);
+
+        $makeItem = function (string $name, float $amount, bool $gst, bool $pst, string $qbId, int $svcId): InvoiceItem {
+            $svc = new Service(['name' => $name, 'price' => $amount]);
+            $svc->id = $svcId;
+            $svc->quickbooks_item_id = $qbId;
+
+            $os = new OrderService();
+            $os->setRelation('service', $svc);
+
+            $item = new InvoiceItem([
+                'description' => $name,
+                'quantity' => 1,
+                'unit_price' => $amount,
+                'amount' => $amount,
+                'gst_enabled' => $gst,
+                'pst_enabled' => $pst,
+            ]);
+            $item->setRelation('orderService', $os);
+            Cache::put("qb_item_verified_v2_realm-ca-bc-rates_{$svcId}_{$qbId}", true, 3600);
+            return $item;
+        };
+
+        $invoice = new Invoice([
+            'id' => 601,
+            'organization_id' => $org->id,
+            'order_id' => 365,
+            'invoice_number' => 'INV-BCFLOORPLANS-2026-00056',
+            'subtotal' => 540.17,
+            'tax_amount' => 30.40,
+            'total' => 570.57,
+            'tax_details' => [
+                'GST' => ['rate' => 5, 'amount' => 27.01],
+                'PST' => ['rate' => 7, 'amount' => 3.39],
+            ],
+        ]);
+        $invoice->setRelation('organization', $org);
+        $invoice->setRelation('order', $order);
+        $invoice->setRelation('agent', $agent);
+        $invoice->setRelation('items', new Collection([
+            $makeItem('Matterport', 180.00, true, false, '237', 86),
+            $makeItem('Feature Sheets', 57.00, true, true, '236', 98),
+        ]));
+
+        $taxCodes = [
+            // Combined TaxCode whose name does NOT literally contain "GST" and "PST"
+            (object)[
+                'Id' => '15',
+                'Name' => 'BC Sales Tax',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [
+                        (object)['TaxRateRef' => (object)['value' => '92']],
+                        (object)['TaxRateRef' => (object)['value' => '93']],
+                    ],
+                ],
+            ],
+            // Single-rate Sales GST TaxCode
+            (object)[
+                'Id' => '12',
+                'Name' => 'GST',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '92']]],
+                ],
+            ],
+        ];
+
+        $taxRates = [
+            (object)['Id' => '92', 'Name' => 'GST 5%', 'RateValue' => 5],
+            (object)['Id' => '93', 'Name' => 'PST BC 7%', 'RateValue' => 7],
+        ];
+
+        $ds = $this->makeStubDataService('CA', true, $taxCodes, $taxRates);
+
+        $service = new QuickBooksService();
+        $ref = new \ReflectionProperty(QuickBooksService::class, 'organization');
+        $ref->setAccessible(true);
+        $ref->setValue($service, $org);
+
+        $method = new ReflectionMethod(QuickBooksService::class, 'prepareInvoicePayload');
+        $method->setAccessible(true);
+        $payload = $method->invoke($service, $ds, $invoice, $org, '334');
+
+        $this->assertSame('12', $payload['Line'][0]->SalesItemLineDetail->TaxCodeRef->value);
+        $this->assertSame('15', $payload['Line'][1]->SalesItemLineDetail->TaxCodeRef->value);
+    }
+
+    public function test_canadian_mixed_invoice_falls_back_to_gst_when_no_combined_tax_code_exists(): void
+    {
+        $org = new Organization(['qb_realm_id' => 'realm-ca-bc-fallback']);
+        $org->id = 17;
+
+        $property = new Property(['address' => '841 Cherry Street, New Westminster, BC']);
+        $agent = new Agent(['first_name' => 'Todd', 'last_name' => 'Conner']);
+        $order = new Order(['id' => 365, 'organization_id' => $org->id]);
+        $order->setRelation('property', $property);
+        $order->setRelation('organization', $org);
+
+        $makeItem = function (string $name, float $amount, bool $gst, bool $pst, string $qbId, int $svcId): InvoiceItem {
+            $svc = new Service(['name' => $name, 'price' => $amount]);
+            $svc->id = $svcId;
+            $svc->quickbooks_item_id = $qbId;
+
+            $os = new OrderService();
+            $os->setRelation('service', $svc);
+
+            $item = new InvoiceItem([
+                'description' => $name,
+                'quantity' => 1,
+                'unit_price' => $amount,
+                'amount' => $amount,
+                'gst_enabled' => $gst,
+                'pst_enabled' => $pst,
+            ]);
+            $item->setRelation('orderService', $os);
+            Cache::put("qb_item_verified_v2_realm-ca-bc-fallback_{$svcId}_{$qbId}", true, 3600);
+            return $item;
+        };
+
+        $invoice = new Invoice([
+            'id' => 602,
+            'organization_id' => $org->id,
+            'order_id' => 365,
+            'invoice_number' => 'INV-BCFLOORPLANS-2026-00056',
+            'subtotal' => 540.17,
+            'tax_amount' => 30.40,
+            'total' => 570.57,
+            'tax_details' => [
+                'GST' => ['rate' => 5, 'amount' => 27.01],
+                'PST' => ['rate' => 7, 'amount' => 3.39],
+            ],
+        ]);
+        $invoice->setRelation('organization', $org);
+        $invoice->setRelation('order', $order);
+        $invoice->setRelation('agent', $agent);
+        $invoice->setRelation('items', new Collection([
+            $makeItem('Matterport', 180.00, true, false, '237', 86),
+            $makeItem('Feature Sheets', 57.00, true, true, '236', 98),
+        ]));
+
+        // Only GST exists in QB (no combined GST/PST code)
+        $taxCodes = [
+            (object)[
+                'Id' => '12',
+                'Name' => 'GST',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '92']]],
+                ],
+            ],
+        ];
+
+        $ds = $this->makeStubDataService('CA', true, $taxCodes);
+
+        $service = new QuickBooksService();
+        $ref = new \ReflectionProperty(QuickBooksService::class, 'organization');
+        $ref->setAccessible(true);
+        $ref->setValue($service, $org);
+
+        $method = new ReflectionMethod(QuickBooksService::class, 'prepareInvoicePayload');
+        $method->setAccessible(true);
+        $payload = $method->invoke($service, $ds, $invoice, $org, '334');
+
+        // Feature Sheets must fall back to GST ('12') instead of null
+        $this->assertSame('12', $payload['Line'][0]->SalesItemLineDetail->TaxCodeRef->value);
+        $this->assertSame('12', $payload['Line'][1]->SalesItemLineDetail->TaxCodeRef->value);
+    }
+
+    public function test_canadian_short_tax_code_names_g_and_s_match_by_rates_and_ignore_zero_rate_instalment_codes(): void
+    {
+        $org = new Organization(['qb_realm_id' => 'realm-ca-bc-live']);
+        $org->id = 18;
+
+        $property = new Property(['address' => '841 Cherry Street, New Westminster, BC']);
+        $agent = new Agent(['first_name' => 'Todd', 'last_name' => 'Conner']);
+        $order = new Order(['id' => 365, 'organization_id' => $org->id]);
+        $order->setRelation('property', $property);
+        $order->setRelation('organization', $org);
+
+        $makeItem = function (string $name, float $amount, bool $gst, bool $pst, string $qbId, int $svcId): InvoiceItem {
+            $svc = new Service(['name' => $name, 'price' => $amount]);
+            $svc->id = $svcId;
+            $svc->quickbooks_item_id = $qbId;
+
+            $os = new OrderService();
+            $os->setRelation('service', $svc);
+
+            $item = new InvoiceItem([
+                'description' => $name,
+                'quantity' => 1,
+                'unit_price' => $amount,
+                'amount' => $amount,
+                'gst_enabled' => $gst,
+                'pst_enabled' => $pst,
+            ]);
+            $item->setRelation('orderService', $os);
+            Cache::put("qb_item_verified_v2_realm-ca-bc-live_{$svcId}_{$qbId}", true, 3600);
+            return $item;
+        };
+
+        $invoice = new Invoice([
+            'id' => 600,
+            'organization_id' => $org->id,
+            'order_id' => 365,
+            'invoice_number' => 'INV-BCFLOORPLANS-2026-00056',
+            'subtotal' => 540.17,
+            'tax_amount' => 30.40,
+            'total' => 570.57,
+            'tax_details' => [
+                'GST' => ['rate' => 5, 'amount' => 27.01],
+                'PST' => ['rate' => 7, 'amount' => 3.39],
+            ],
+        ]);
+        $invoice->setRelation('organization', $org);
+        $invoice->setRelation('order', $order);
+        $invoice->setRelation('agent', $agent);
+        $invoice->setRelation('items', new Collection([
+            $makeItem('Matterport', 180.00, true, false, '237', 86),
+            $makeItem('Feature Sheets', 57.00, true, true, '236', 98),
+        ]));
+
+        // Mirror exact live QBO Canada TaxCodes
+        $taxCodes = [
+            (object)[
+                'Id' => '12',
+                'Name' => 'gst instalment payments',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[],
+                'PurchaseTaxRateList' => (object)[],
+            ],
+            (object)[
+                'Id' => '2',
+                'Name' => 'G',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '92']]],
+                ],
+                'PurchaseTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '92']]],
+                ],
+            ],
+            (object)[
+                'Id' => '5',
+                'Name' => 'S',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [
+                        (object)['TaxRateRef' => (object)['value' => '92']],
+                        (object)['TaxRateRef' => (object)['value' => '93']],
+                    ],
+                ],
+                'PurchaseTaxRateList' => (object)[
+                    'TaxRateDetail' => [
+                        (object)['TaxRateRef' => (object)['value' => '92']],
+                        (object)['TaxRateRef' => (object)['value' => '93']],
+                    ],
+                ],
+            ],
+            (object)[
+                'Id' => '6',
+                'Name' => 'P',
+                'Taxable' => 'true',
+                'SalesTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '93']]],
+                ],
+                'PurchaseTaxRateList' => (object)[
+                    'TaxRateDetail' => [(object)['TaxRateRef' => (object)['value' => '93']]],
+                ],
+            ],
+        ];
+
+        $taxRates = [
+            (object)['Id' => '92', 'Name' => 'GST', 'RateValue' => 5],
+            (object)['Id' => '93', 'Name' => 'PST BC', 'RateValue' => 7],
+        ];
+
+        $ds = $this->makeStubDataService('CA', true, $taxCodes, $taxRates);
+
+        $service = new QuickBooksService();
+        $ref = new \ReflectionProperty(QuickBooksService::class, 'organization');
+        $ref->setAccessible(true);
+        $ref->setValue($service, $org);
+
+        $method = new ReflectionMethod(QuickBooksService::class, 'prepareInvoicePayload');
+        $method->setAccessible(true);
+        $payload = $method->invoke($service, $ds, $invoice, $org, '334');
+
+        // Matterport -> '2' ("G", GST 5%), NOT '12' ("gst instalment payments")
+        $this->assertSame('2', $payload['Line'][0]->SalesItemLineDetail->TaxCodeRef->value);
+        // Feature Sheets -> '5' ("S", GST 5% + PST 7%)
+        $this->assertSame('5', $payload['Line'][1]->SalesItemLineDetail->TaxCodeRef->value);
     }
 
     public function test_us_company_with_sales_tax_enabled_uses_native_txn_tax_detail_and_custom_code(): void

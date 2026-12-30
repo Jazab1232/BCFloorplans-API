@@ -462,6 +462,7 @@ Route::group(["middleware" => ["auth:api", "resolve.org"]], function () {
         // Invoice Management
         Route::post('invoices/create', [QuickBooksController::class, 'createInvoice']);
         Route::get('invoices/{invoice_id}', [QuickBooksController::class, 'getInvoice']);
+        Route::post('invoices/{uuid}/resync', [QuickBooksController::class, 'resyncInvoice']);
         Route::post('invoices/void', [QuickBooksController::class, 'voidInvoice']);
 
         // Sync Management

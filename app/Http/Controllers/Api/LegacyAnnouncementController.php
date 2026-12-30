@@ -7,6 +7,7 @@ use App\Models\LegacyMigration\LegacyAnnouncementCampaign;
 use App\Models\LegacyMigration\LegacyAnnouncementRecipient;
 use App\Models\Organization;
 use App\Services\LegacyMigration\LegacyAnnouncementService;
+use App\Services\LegacyMigration\LegacyLedgerService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Throwable;
@@ -24,10 +25,17 @@ class LegacyAnnouncementController extends Controller
             return $orgId;
         }
 
-        return response()->json([
-            'success' => true,
-            'data' => $this->announcements->getTemplatesAndAudienceStats($orgId),
-        ]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $this->announcements->getTemplatesAndAudienceStats($orgId),
+            ]);
+        } catch (Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to load launch announcement templates: ' . $e->getMessage(),
+            ], 500);
+        }
     }
 
     public function saveTemplate(Request $request, string $audience): JsonResponse
@@ -136,6 +144,10 @@ class LegacyAnnouncementController extends Controller
         $orgId = $this->resolveAuthorizedOrgId($request);
         if ($orgId instanceof JsonResponse) {
             return $orgId;
+        }
+
+        if (!LegacyLedgerService::targetHasTable('legacy_announcement_campaigns')) {
+            return response()->json(['success' => true, 'data' => []]);
         }
 
         $campaigns = LegacyAnnouncementCampaign::with('createdBy:id,first_name,last_name,email')

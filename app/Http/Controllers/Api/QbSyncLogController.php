@@ -38,6 +38,15 @@ class QbSyncLogController extends Controller
                 $query->where('entity_type', $request->query('entity_type'));
             }
 
+            $search = trim((string) $request->query('search', ''));
+            if ($search !== '') {
+                $query->where(function ($q) use ($search) {
+                    $q->where('qb_doc_number', 'ilike', "%{$search}%")
+                      ->orWhereRaw('CAST(entity_id AS TEXT) ILIKE ?', ["%{$search}%"])
+                      ->orWhere('qb_entity_id', 'ilike', "%{$search}%");
+                });
+            }
+
             $logs = $query->limit($limit)->get();
 
             $formattedData = $logs->map(function ($log) {
@@ -149,6 +158,12 @@ class QbSyncLogController extends Controller
             // ourselves based on whether $result is non-null (success) or null (fail).
             // ─────────────────────────────────────────────────────────────────
             $finalizeLog = function ($result) use ($log) {
+                $sibling = \App\Models\QbSyncLog::where('entity_type', $log->entity_type)
+                    ->where('entity_id', $log->entity_id)
+                    ->where('id', '!=', $log->id)
+                    ->latest('id')
+                    ->first();
+
                 if ($result !== null) {
                     // Extract the QB entity ID from the result (array or string)
                     $qbEntityId = is_array($result)
@@ -158,23 +173,30 @@ class QbSyncLogController extends Controller
                     $log->update([
                         'status'        => 'success',
                         'qb_entity_id'  => $qbEntityId,
+                        'qb_doc_number' => $sibling?->qb_doc_number ?? $log->qb_doc_number,
+                        'payload'       => $sibling?->payload ?? $log->payload,
+                        'response'      => $sibling?->response ?? $log->response,
                         'error_message' => null,
                         'attempts'      => $log->attempts + 1,
                     ]);
                 } else {
-                    // Pull the real error from the newest sibling log the sync service created
-                    $sibling = \App\Models\QbSyncLog::where('entity_type', $log->entity_type)
+                    // Pull the real error from the newest failed sibling log the sync service created
+                    $failedSibling = \App\Models\QbSyncLog::where('entity_type', $log->entity_type)
                         ->where('entity_id', $log->entity_id)
                         ->where('status', 'failed')
                         ->where('id', '!=', $log->id)
-                        ->latest()
+                        ->latest('id')
                         ->first();
 
-                    $errorMessage = $sibling?->error_message ?? 'Sync failed — check server logs.';
+                    $sourceSibling = $failedSibling ?? $sibling;
+                    $errorMessage = $sourceSibling?->error_message ?? 'Sync failed — check server logs.';
 
                     $log->update([
                         'status'        => 'failed',
                         'error_message' => $errorMessage,
+                        'qb_doc_number' => $sourceSibling?->qb_doc_number ?? $log->qb_doc_number,
+                        'payload'       => $sourceSibling?->payload ?? $log->payload,
+                        'response'      => $sourceSibling?->response ?? $log->response,
                         'attempts'      => $log->attempts + 1,
                     ]);
                 }
@@ -206,9 +228,17 @@ class QbSyncLogController extends Controller
                         $result = $qbService->syncInvoiceToQB($invoice);
                         $finalizeLog($result);
                     } catch (\Throwable $syncEx) {
+                        $sibling = \App\Models\QbSyncLog::where('entity_type', $log->entity_type)
+                            ->where('entity_id', $log->entity_id)
+                            ->where('id', '!=', $log->id)
+                            ->latest('id')
+                            ->first();
                         $log->update([
                             'status'        => 'failed',
                             'error_message' => $syncEx->getMessage(),
+                            'qb_doc_number' => $sibling?->qb_doc_number ?? $log->qb_doc_number,
+                            'payload'       => $sibling?->payload ?? $log->payload,
+                            'response'      => $sibling?->response ?? $log->response,
                             'attempts'      => $log->attempts + 1,
                         ]);
                     }
