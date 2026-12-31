@@ -56,21 +56,24 @@ class SyncInvoiceToQuickBooks implements ShouldQueue
         // resolve the Consolidated Invoice for the SAME agent instead of creating a duplicate QB invoice.
         if ($invoice->order_id && $invoice->notes && stripos($invoice->notes, 'service invoice') !== false) {
             $isCoAgentInvoice = in_array($invoice->agent_type, ['co-agent', 'co_agent'], true);
+            $isTransferred = !is_null($invoice->original_agent_id);
+            $shareOwnerAgentId = $invoice->original_agent_id ?? $invoice->agent_id;
 
             $mainInvoice = Invoice::with(['order.property', 'items.orderService.service', 'agent', 'order.organization'])
                 ->where('order_id', $invoice->order_id)
-                ->when($invoice->agent_id, fn ($q) => $q->where('agent_id', $invoice->agent_id))
+                ->when($shareOwnerAgentId, fn ($q) => $q->whereRaw('COALESCE(original_agent_id, agent_id) = ?', [$shareOwnerAgentId]))
                 ->where(function ($q) {
                     $q->where('notes', 'ilike', '%consolidated%')
                       ->orWhere('notes', 'ilike', '%add-on service invoice%');
                 })
                 ->first();
 
-            // Fallback: look for primary agent invoice not flagged as service invoice (only if not a co-agent invoice)
-            if (!$mainInvoice && !$isCoAgentInvoice) {
+            // Fallback: look for primary agent invoice not flagged as service invoice (only if not a co-agent or transferred invoice)
+            if (!$mainInvoice && !$isCoAgentInvoice && !$isTransferred) {
                 $mainInvoice = Invoice::with(['order.property', 'items.orderService.service', 'agent', 'order.organization'])
                     ->where('order_id', $invoice->order_id)
                     ->where('agent_type', 'primary')
+                    ->whereNull('original_agent_id')
                     ->where(function ($q) {
                         $q->whereNull('notes')
                           ->orWhere('notes', 'not ilike', '%service invoice%');

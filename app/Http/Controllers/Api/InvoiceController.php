@@ -211,6 +211,7 @@ class InvoiceController extends Controller
                 'order:id,uuid,property_id,order_status,payment_status',
                 'order.property:id,address,city,province,postal_code,square_footage',
                 'agent:id,uuid,first_name,last_name,email',
+                'originalAgent:id,uuid,first_name,last_name,email',
                 'items',
                 'items.orderService:id,uuid,service_id,option_id,amount,status,payment_status',
                 'items.orderService.option:id,uuid,title,quantity,sq_ft_range,sq_ft_rate',
@@ -309,6 +310,7 @@ class InvoiceController extends Controller
                 'order:id,uuid,property_id,order_status,payment_status,amount,created_at',
                 'order.property:id,address,suite,city,province,postal_code,country,square_footage',
                 'agent:id,uuid,first_name,last_name,email',
+                'originalAgent:id,uuid,first_name,last_name,email',
                 'items',
                 'items.orderService:id,uuid,service_id,option_id,amount,status,payment_status',
                 'items.orderService.option:id,uuid,title,quantity,sq_ft_range,sq_ft_rate',
@@ -1264,6 +1266,150 @@ class InvoiceController extends Controller
             return response()->json(['success' => true, 'message' => 'Payment recorded.', 'data' => $invoice->fresh(['payments', 'items'])]);
         } catch (\Throwable $e) {
             DB::rollBack();
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Transfer ownership of an unpaid co-agent invoice (and its linked unpaid service invoices)
+     * to the order's primary/main agent. Once paid, QuickBooks syncs it under the main agent.
+     */
+    public function transferToPrimary(Request $request, string $uuid): JsonResponse
+    {
+        if (!($request->user() instanceof \App\Models\User)) {
+            return response()->json(['success' => false, 'message' => 'Admin access required to transfer invoice ownership.'], 403);
+        }
+
+        $request->validate([
+            'reason' => 'nullable|string|max:1000',
+        ]);
+
+        try {
+            $invoice = Invoice::with(['order.agent', 'agent'])->where('uuid', $uuid)->firstOrFail();
+
+            if (!in_array($invoice->agent_type, ['co-agent', 'co_agent'], true)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Only co-agent invoices can be transferred to the main agent.',
+                ], 422);
+            }
+
+            $order = $invoice->order;
+            if (!$order || !$order->agent_id) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This invoice is not linked to an order with a primary agent.',
+                ], 422);
+            }
+
+            if ((int) $invoice->agent_id === (int) $order->agent_id) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This invoice is already owned by the main agent.',
+                ], 422);
+            }
+
+            $status = strtolower((string) $invoice->status);
+            if (!in_array($status, ['draft', 'issued'], true) || (float) $invoice->paid_amount > 0) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Only unpaid invoices (draft or issued) can be transferred to the main agent.',
+                ], 422);
+            }
+
+            if (!empty($invoice->quickbooks_invoice_id)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This invoice is already synced to QuickBooks under the co-agent and cannot be transferred directly.',
+                ], 422);
+            }
+
+            $oldAgent = $invoice->agent;
+            $primaryAgent = $order->agent;
+            $oldAgentId = (int) $invoice->agent_id;
+            $primaryAgentId = (int) $order->agent_id;
+            $oldAgentName = $oldAgent
+                ? (trim($oldAgent->first_name . ' ' . $oldAgent->last_name) ?: $oldAgent->email)
+                : "Agent #{$oldAgentId}";
+            $primaryAgentName = $primaryAgent
+                ? (trim($primaryAgent->first_name . ' ' . $primaryAgent->last_name) ?: $primaryAgent->email)
+                : "Agent #{$primaryAgentId}";
+            $reason = $request->filled('reason') ? trim((string) $request->reason) : null;
+            $admin = $request->user();
+            $now = now();
+
+            $transferredUuids = [];
+
+            DB::transaction(function () use (
+                $order,
+                $oldAgentId,
+                $primaryAgentId,
+                $oldAgentName,
+                $primaryAgentName,
+                $reason,
+                $admin,
+                $now,
+                &$transferredUuids
+            ) {
+                $invoicesToTransfer = Invoice::where('order_id', $order->id)
+                    ->where('agent_id', $oldAgentId)
+                    ->whereIn('agent_type', ['co-agent', 'co_agent'])
+                    ->whereIn('status', ['draft', 'issued'])
+                    ->where('paid_amount', '<=', 0)
+                    ->whereNull('quickbooks_invoice_id')
+                    ->lockForUpdate()
+                    ->get();
+
+                $auditLine = "Transferred from {$oldAgentName} to {$primaryAgentName} on " . $now->format('Y-m-d');
+                if ($reason) {
+                    $auditLine .= " (Reason: {$reason})";
+                }
+
+                foreach ($invoicesToTransfer as $inv) {
+                    $existingNotes = trim((string) ($inv->notes ?? ''));
+                    $updatedNotes = $existingNotes !== ''
+                        ? "{$existingNotes} | {$auditLine}"
+                        : $auditLine;
+
+                    $inv->update([
+                        'original_agent_id' => $inv->original_agent_id ?? $oldAgentId,
+                        'agent_id'          => $primaryAgentId,
+                        'agent_type'        => 'primary',
+                        'transferred_at'    => $now,
+                        'transferred_by'    => $admin->id,
+                        'transfer_reason'   => $reason,
+                        'notes'             => $updatedNotes,
+                    ]);
+
+                    $transferredUuids[] = $inv->uuid;
+                }
+            });
+
+            $count = count($transferredUuids);
+            $freshInvoice = $invoice->fresh([
+                'order:id,uuid,property_id,order_status,payment_status,amount,created_at',
+                'order.property:id,address,suite,city,province,postal_code,country,square_footage',
+                'agent:id,uuid,first_name,last_name,email',
+                'originalAgent:id,uuid,first_name,last_name,email',
+                'items',
+                'items.orderService:id,uuid,service_id,option_id,amount,status,payment_status',
+                'items.orderService.option:id,uuid,title,quantity,sq_ft_range,sq_ft_rate',
+                'items.orderService.service:id,name,category_id',
+                'items.orderService.service.category:id,name',
+                'payments:id,uuid,invoice_id,amount,status,paid_at,stripe_receipt_url,payment_method',
+            ]);
+
+            return response()->json([
+                'success' => true,
+                'message' => $count === 1
+                    ? "Invoice transferred from {$oldAgentName} to {$primaryAgentName}."
+                    : "{$count} invoices transferred from {$oldAgentName} to {$primaryAgentName}.",
+                'data' => $freshInvoice,
+                'transferred_count' => $count,
+                'transferred_invoice_uuids' => $transferredUuids,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('InvoiceController@transferToPrimary error: ' . $e->getMessage());
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }
     }

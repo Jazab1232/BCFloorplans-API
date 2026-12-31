@@ -501,6 +501,7 @@ Route::group(["middleware" => ["auth.any:api,agent-api,subaccount-api", "resolve
         Route::post('/{uuid}/refund', [InvoiceController::class, 'refund']);
         Route::get('/{uuid}/refund-receipts', [InvoiceController::class, 'getRefundReceipts']);
         Route::post('/{uuid}/markPaid', [InvoiceController::class, 'markPaid']);
+        Route::post('/{uuid}/transfer-to-primary', [InvoiceController::class, 'transferToPrimary']);
         Route::post('/{uuid}/extra-items', [InvoiceController::class, 'syncExtraItems']);
         Route::delete('/{uuid}', [InvoiceController::class, 'destroy']);
     });

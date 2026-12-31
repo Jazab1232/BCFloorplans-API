@@ -19,6 +19,7 @@ class Invoice extends Model
         'invoice_number',
         'order_id',
         'agent_id',
+        'original_agent_id',
         'status', // draft, issued, partially_paid, paid, void, refunded
         'subtotal',
         'tax_rate',
@@ -34,6 +35,9 @@ class Invoice extends Model
         'notes',
         'split_details', // JSON for co-agent splits
         'agent_type', // primary or co-agent
+        'transferred_at',
+        'transferred_by',
+        'transfer_reason',
         'created_by',
         'quickbooks_invoice_id',
         'quickbooks_synced_at',
@@ -50,6 +54,7 @@ class Invoice extends Model
         'due_date' => 'date',
         'issued_at' => 'datetime',
         'paid_at' => 'datetime',
+        'transferred_at' => 'datetime',
         'quickbooks_synced_at' => 'datetime',
         'quickbooks_sync_skipped_at' => 'datetime',
         'split_details' => 'array',
@@ -64,6 +69,16 @@ class Invoice extends Model
     public function agent(): BelongsTo
     {
         return $this->belongsTo(Agent::class);
+    }
+
+    public function originalAgent(): BelongsTo
+    {
+        return $this->belongsTo(Agent::class, 'original_agent_id');
+    }
+
+    public function transferredBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'transferred_by');
     }
 
     public function items(): HasMany
@@ -1322,11 +1337,12 @@ class Invoice extends Model
                  || in_array($invoice->agent_type, ['co-agent', 'co_agent'], true);
 
              if ($isSplitInvoice && $invoice->agent_id) {
+                 $shareOwnerAgentId = $invoice->original_agent_id ?? $invoice->agent_id;
                  $paidServiceIdsForAgent = InvoiceItem::where('is_extra', false)
                      ->whereNotNull('order_service_id')
-                     ->whereHas('invoice', function ($query) use ($invoice) {
+                     ->whereHas('invoice', function ($query) use ($invoice, $shareOwnerAgentId) {
                          $query->where('order_id', $invoice->order_id)
-                             ->where('agent_id', $invoice->agent_id)
+                             ->whereRaw('COALESCE(original_agent_id, agent_id) = ?', [$shareOwnerAgentId])
                              ->where('status', 'paid');
                      })
                      ->pluck('order_service_id');
@@ -1423,7 +1439,19 @@ class Invoice extends Model
                          ->where('payment_type', '!=', 'refund');
 
                      if ($isSplitInvoice && $invoice->agent_id) {
-                         $servicePaymentsQuery->where('agent_id', $invoice->agent_id);
+                         $shareOwnerAgentId = $invoice->original_agent_id ?? $invoice->agent_id;
+                         $shareSiblingIds = static::where('order_id', $invoice->order_id)
+                             ->whereRaw('COALESCE(original_agent_id, agent_id) = ?', [$shareOwnerAgentId])
+                             ->pluck('id')
+                             ->toArray();
+
+                         $servicePaymentsQuery->where(function ($q) use ($invoice, $shareSiblingIds) {
+                             $q->whereIn('invoice_id', $shareSiblingIds)
+                               ->orWhere(function ($q2) use ($invoice) {
+                                   $q2->whereNull('invoice_id')
+                                      ->where('agent_id', $invoice->agent_id);
+                               });
+                         });
                      }
 
                      $servicePayments = $servicePaymentsQuery->get()
@@ -1432,7 +1460,7 @@ class Invoice extends Model
                      $coveredServiceIds = $servicePayments->pluck('order_service_id')->filter()->unique()->toArray();
                      $actualServicePayments += (float) $servicePayments->sum('amount');
 
-                     // 2. For paid services not covered by direct order_service_id payments, sum from sibling service invoices of the SAME agent
+                     // 2. For paid services not covered by direct order_service_id payments, sum from sibling service invoices of the SAME share owner
                      $uncoveredServiceIds = array_diff($paidOrderServiceIds, $coveredServiceIds);
                      if (!empty($uncoveredServiceIds)) {
                          $siblingInvoicesQuery = static::where('order_id', $invoice->order_id)
@@ -1444,7 +1472,8 @@ class Invoice extends Model
                              ->with('payments');
 
                          if ($isSplitInvoice && $invoice->agent_id) {
-                             $siblingInvoicesQuery->where('agent_id', $invoice->agent_id);
+                             $shareOwnerAgentId = $invoice->original_agent_id ?? $invoice->agent_id;
+                             $siblingInvoicesQuery->whereRaw('COALESCE(original_agent_id, agent_id) = ?', [$shareOwnerAgentId]);
                          }
 
                          $siblingInvoices = $siblingInvoicesQuery->get();
@@ -1909,11 +1938,12 @@ class Invoice extends Model
                 continue;
             }
 
-            // Determine multiplier (for split invoices)
+            // Determine multiplier (for split invoices; preserve original owner share after transfer)
             $multiplier = 1.0;
+            $shareOwnerAgentId = $invoice->original_agent_id ?? $invoice->agent_id;
             if (!empty($invoice->split_details['splits'])) {
                 foreach ($invoice->split_details['splits'] as $split) {
-                    if ($split['agent_id'] == $invoice->agent_id) {
+                    if ($split['agent_id'] == $shareOwnerAgentId) {
                         $multiplier = (float)$split['percentage'] / 100;
                         break;
                     }

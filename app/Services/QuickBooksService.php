@@ -809,23 +809,26 @@ class QuickBooksService
      */
     public function syncInvoiceToQB(\App\Models\Invoice $invoice): ?array
     {
-        // 1. Resolve to Consolidated Invoice for the SAME agent if this is an individual service invoice
+        // 1. Resolve to Consolidated Invoice for the SAME share owner if this is an individual service invoice
         if ($invoice->order_id && $invoice->notes && stripos($invoice->notes, 'service invoice') !== false) {
             $isCoAgentInvoice = in_array($invoice->agent_type, ['co-agent', 'co_agent'], true);
+            $isTransferred = !is_null($invoice->original_agent_id);
+            $shareOwnerAgentId = $invoice->original_agent_id ?? $invoice->agent_id;
 
             $mainInvoice = \App\Models\Invoice::with(['order.property', 'items.orderService.service', 'agent', 'order.organization'])
                 ->where('order_id', $invoice->order_id)
-                ->when($invoice->agent_id, fn ($q) => $q->where('agent_id', $invoice->agent_id))
+                ->when($shareOwnerAgentId, fn ($q) => $q->whereRaw('COALESCE(original_agent_id, agent_id) = ?', [$shareOwnerAgentId]))
                 ->where(function ($q) {
                     $q->where('notes', 'ilike', '%consolidated%')
                       ->orWhere('notes', 'ilike', '%add-on service invoice%');
                 })
                 ->first();
 
-            if (!$mainInvoice && !$isCoAgentInvoice) {
+            if (!$mainInvoice && !$isCoAgentInvoice && !$isTransferred) {
                 $mainInvoice = \App\Models\Invoice::with(['order.property', 'items.orderService.service', 'agent', 'order.organization'])
                     ->where('order_id', $invoice->order_id)
                     ->where('agent_type', 'primary')
+                    ->whereNull('original_agent_id')
                     ->where(function ($q) {
                         $q->whereNull('notes')
                           ->orWhere('notes', 'not ilike', '%service invoice%');
@@ -3383,18 +3386,32 @@ class QuickBooksService
 
         $qbInvoiceId = $mainInvoice->quickbooks_invoice_id;
 
-        // Find all successful payments for this order (scoped to invoice owner on split orders) that have not yet been synced to QB
+        // Find all successful payments for this order (scoped to invoice share owner on split orders) that have not yet been synced to QB
         $isSplitOrder = ($mainInvoice->order && (bool) $mainInvoice->order->split_invoice)
             || !empty($mainInvoice->split_details['splits'])
-            || in_array($mainInvoice->agent_type, ['co-agent', 'co_agent'], true);
+            || in_array($mainInvoice->agent_type, ['co-agent', 'co_agent'], true)
+            || !is_null($mainInvoice->original_agent_id);
 
         $unsyncedPaymentsQuery = AgentPayment::where('order_id', $mainInvoice->order_id)
             ->where('status', 'succeeded')
             ->where('amount', '>', 0)
             ->whereNull('quickbooks_payment_id');
 
+        $shareSiblingIds = [];
         if ($isSplitOrder && $mainInvoice->agent_id) {
-            $unsyncedPaymentsQuery->where('agent_id', $mainInvoice->agent_id);
+            $shareOwnerAgentId = $mainInvoice->original_agent_id ?? $mainInvoice->agent_id;
+            $shareSiblingIds = \App\Models\Invoice::where('order_id', $mainInvoice->order_id)
+                ->whereRaw('COALESCE(original_agent_id, agent_id) = ?', [$shareOwnerAgentId])
+                ->pluck('id')
+                ->toArray();
+
+            $unsyncedPaymentsQuery->where(function ($q) use ($mainInvoice, $shareSiblingIds) {
+                $q->whereIn('invoice_id', $shareSiblingIds)
+                  ->orWhere(function ($q2) use ($mainInvoice) {
+                      $q2->whereNull('invoice_id')
+                         ->where('agent_id', $mainInvoice->agent_id);
+                  });
+            });
         }
 
         $unsyncedPayments = $unsyncedPaymentsQuery
@@ -3435,14 +3452,19 @@ class QuickBooksService
         }
 
         // Also update any already-synced payments that missed quickbooks_invoice_id reference
-        AgentPayment::where('order_id', $mainInvoice->order_id)
+        $missingRefQuery = AgentPayment::where('order_id', $mainInvoice->order_id)
             ->where('status', 'succeeded')
             ->whereNotNull('quickbooks_payment_id')
-            ->whereNull('quickbooks_invoice_id')
-            ->update([
-                'quickbooks_invoice_id' => $qbInvoiceId,
-                'quickbooks_synced_at'  => now(),
-            ]);
+            ->whereNull('quickbooks_invoice_id');
+
+        if ($isSplitOrder && !empty($shareSiblingIds)) {
+            $missingRefQuery->whereIn('invoice_id', $shareSiblingIds);
+        }
+
+        $missingRefQuery->update([
+            'quickbooks_invoice_id' => $qbInvoiceId,
+            'quickbooks_synced_at'  => now(),
+        ]);
 
         return $syncedPaymentIds;
     }
