@@ -604,6 +604,14 @@ class PresignedUrlController extends Controller
                         ] : null,
                     ]);
 
+                    if ($isPdf && $tour) {
+                        try {
+                            PrintRequestController::attachUploadedPdfToDesignAndPrintRequest($tour, $tourFile);
+                        } catch (\Throwable $prEx) {
+                            Log::warning('Failed attaching uploaded PDF to Design & Print PrintRequest: ' . $prEx->getMessage());
+                        }
+                    }
+
                     if ($isAdminApproved) {
                         $svcKey = $serviceId ? (string) $serviceId : 'default';
                         if (!isset($approvedFilesByService[$svcKey])) {

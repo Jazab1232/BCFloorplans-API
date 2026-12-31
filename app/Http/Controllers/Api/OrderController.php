@@ -588,6 +588,14 @@ class OrderController extends Controller
                 $orderServices[$serviceModel->id] = $orderService;
                 $serviceAmounts[$serviceModel->id] = $service['amount'];
                 $totalAmount += $service['amount'];
+
+                if (strtolower((string) ($serviceModel->type ?? '')) === 'design_and_print') {
+                    try {
+                        PrintRequestController::createOrSyncForDesignAndPrintService($order, $orderService, true);
+                    } catch (\Throwable $prEx) {
+                        Log::warning('Failed creating Design & Print PrintRequest on order store: ' . $prEx->getMessage());
+                    }
+                }
             }
 
             // Detect applicable packages
@@ -2109,6 +2117,15 @@ private function processServices($order, array $incomingServices): array
                         $printReq->update($printReqUpdate);
                     }
                 }
+
+                // Sync with associated PrintRequest if this is a Design & Print service
+                if (strtolower((string) ($serviceModel->type ?? '')) === 'design_and_print') {
+                    try {
+                        PrintRequestController::createOrSyncForDesignAndPrintService($order, $existing, false);
+                    } catch (\Throwable $prEx) {
+                        Log::warning('Failed syncing Design & Print PrintRequest on order update: ' . $prEx->getMessage());
+                    }
+                }
             }
 
             $orderServices[$serviceModel->id] = $existing;
@@ -2127,6 +2144,14 @@ private function processServices($order, array $incomingServices): array
                 'service_name' => $serviceModel->name,
                 'amount' => $payload['amount'],
             ];
+
+            if (strtolower((string) ($serviceModel->type ?? '')) === 'design_and_print') {
+                try {
+                    PrintRequestController::createOrSyncForDesignAndPrintService($order, $created, true);
+                } catch (\Throwable $prEx) {
+                    Log::warning('Failed creating Design & Print PrintRequest on order update: ' . $prEx->getMessage());
+                }
+            }
         }
 
         $serviceAmounts[$serviceModel->id] = $incoming['amount'];
@@ -2189,6 +2214,12 @@ private function processServices($order, array $incomingServices): array
                 }
             } catch (\Throwable $e) {
                 Log::warning("Failed to dispatch cancellation email to vendor for removed service: " . $e->getMessage());
+            }
+
+            try {
+                PrintRequestController::handleDesignAndPrintServiceRemoved($existing);
+            } catch (\Throwable $prEx) {
+                Log::warning('Failed handling Design & Print PrintRequest on service removal in order update: ' . $prEx->getMessage());
             }
 
             $existing->delete();
@@ -3906,7 +3937,13 @@ private function createOrderNotification($order, array $changes)
                 $serviceInvoice->delete();
             }
 
-            // 3. Delete the OrderService record
+            // 3. Clean up any associated Design & Print PrintRequest and delete the OrderService record
+            try {
+                PrintRequestController::handleDesignAndPrintServiceRemoved($orderService);
+            } catch (\Throwable $prEx) {
+                Log::warning('Failed handling Design & Print PrintRequest on removeService: ' . $prEx->getMessage());
+            }
+
             $orderService->delete();
 
             // 4. Re-evaluate Package Discounts with remaining services

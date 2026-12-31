@@ -9,14 +9,31 @@
         Hello {{ $recipientName }},
     </h2>
 
+    @php
+        $isNeedsDesign = !isset($featureSheet) && empty($printRequest->tour_file_id);
+        $serviceName = $printRequest->orderService?->service?->name;
+    @endphp
+
     <p style="font-size: 14px; margin-bottom: 20px;">
-        An agent has submitted a new feature sheet print request.
+        @if($isNeedsDesign)
+            An agent has booked a Design &amp; Print service that needs to be designed and printed.
+        @else
+            An agent has submitted a new feature sheet print request.
+        @endif
     </p>
 
     <!-- Print Request Details -->
     <div style="background-color: #EFF6FF; padding: 20px; border-radius: 8px; border: 1px solid #BFDBFE; margin-bottom: 20px; color: #1E3A8A;">
         <h3 style="font-size: 15px; margin: 0 0 12px; color: #1E40AF; border-bottom: 1px solid #BFDBFE; padding-bottom: 8px;">Print Specifications</h3>
         <table width="100%" style="font-size: 14px; border-collapse: collapse;">
+            @if($serviceName)
+            <tr>
+                <td style="padding: 6px 0; color: #1E40AF; font-weight: bold;" width="35%">Service:</td>
+                <td style="padding: 6px 0; color: #1E3A8A; font-weight: bold;">
+                    {{ $serviceName }} (Design &amp; Print)
+                </td>
+            </tr>
+            @endif
             <tr>
                 <td style="padding: 6px 0; color: #1E40AF; font-weight: bold;" width="35%">Copies:</td>
                 <td style="padding: 6px 0; color: #1E3A8A; font-weight: bold;">

@@ -16,6 +16,8 @@ class PrintRequest extends Model
     protected $fillable = [
         'uuid',
         'organization_id',
+        'order_id',
+        'order_service_id',
         'feature_sheet_id',
         'tour_file_id',
         'agent_id',
@@ -55,6 +57,22 @@ class PrintRequest extends Model
                 $model->uuid = Str::uuid();
             }
         });
+    }
+
+    /**
+     * Relation to order
+     */
+    public function order()
+    {
+        return $this->belongsTo(Order::class, 'order_id');
+    }
+
+    /**
+     * Relation to order service
+     */
+    public function orderService()
+    {
+        return $this->belongsTo(OrderService::class, 'order_service_id');
     }
 
     /**

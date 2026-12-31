@@ -6,6 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Models\PrintRequest;
 use App\Models\FeatureSheet;
 use App\Models\Notification;
+use App\Models\Order;
+use App\Models\OrderService;
+use App\Models\ProductOption;
+use App\Models\Tour;
+use App\Models\TourFile;
 use App\Mail\NewPrintRequestSubmitted;
 use App\Mail\PrintRequestReady;
 use App\Mail\PrintRequestCompleted;
@@ -74,12 +79,168 @@ class PrintRequestController extends Controller
     }
 
     /**
+     * Resolve copy count for an OrderService / ProductOption.
+     */
+    public static function resolveCopiesForOrderService(OrderService $orderService, ?ProductOption $optionModel = null): int
+    {
+        $option = $optionModel ?? $orderService->option;
+        $copies = $option?->quantity;
+
+        if (!$copies && !empty($orderService->custom)) {
+            if (preg_match('/\d+/', (string) $orderService->custom, $m)) {
+                $copies = (int) $m[0];
+            }
+        }
+
+        if (!$copies && !empty($option?->title)) {
+            if (preg_match('/\d+/', (string) $option->title, $m)) {
+                $copies = (int) $m[0];
+            }
+        }
+
+        return max(1, (int) ($copies ?: 1));
+    }
+
+    /**
+     * Create or sync a PrintRequest for a Design & Print OrderService.
+     */
+    public static function createOrSyncForDesignAndPrintService(Order $order, OrderService $orderService, bool $notifyAdmin = true): ?PrintRequest
+    {
+        $orderService->loadMissing(['service', 'option']);
+
+        if (strtolower((string) ($orderService->service?->type ?? '')) !== 'design_and_print') {
+            return null;
+        }
+
+        $order->loadMissing(['agent', 'property']);
+        if (!$order->agent?->uuid || !$order->property?->uuid) {
+            Log::warning('Skipping Design & Print PrintRequest creation: missing agent or property UUID', [
+                'order_id' => $order->id,
+                'order_service_id' => $orderService->id,
+            ]);
+            return null;
+        }
+
+        $copies = self::resolveCopiesForOrderService($orderService, $orderService->option);
+        $amount = $orderService->amount ?? $orderService->option?->amount;
+        $optionUuid = $orderService->option?->uuid;
+
+        $existing = PrintRequest::where('order_service_id', $orderService->id)
+            ->where('status', '!=', 'Cancelled')
+            ->latest()
+            ->first();
+
+        if ($existing) {
+            $existing->update([
+                'copies' => $copies,
+                'option_id' => $optionUuid,
+                'amount' => $amount,
+            ]);
+            return $existing;
+        }
+
+        $tour = Tour::where('order_id', $order->id)->first();
+
+        $printRequest = PrintRequest::create([
+            'organization_id' => $order->organization_id,
+            'order_id' => $order->id,
+            'order_service_id' => $orderService->id,
+            'feature_sheet_id' => null,
+            'tour_file_id' => null,
+            'agent_id' => $order->agent->uuid,
+            'property_id' => $order->property->uuid,
+            'tour_id' => $tour?->uuid,
+            'copies' => $copies,
+            'option_id' => $optionUuid,
+            'amount' => $amount,
+            'with_bleed' => false,
+            'additional_info' => null,
+            'status' => 'Pending',
+            'is_read' => false,
+            'read_at' => null,
+            'agent_read' => true,
+        ]);
+
+        if ($notifyAdmin) {
+            if (DB::transactionLevel() > 0) {
+                DB::afterCommit(function () use ($printRequest) {
+                    self::notifyAdminNewPrintRequest($printRequest, null);
+                });
+            } else {
+                self::notifyAdminNewPrintRequest($printRequest, null);
+            }
+        }
+
+        return $printRequest;
+    }
+
+    /**
+     * Clean up PrintRequests when a Design & Print OrderService is removed.
+     */
+    public static function handleDesignAndPrintServiceRemoved(OrderService $orderService): void
+    {
+        $printRequests = PrintRequest::where('order_service_id', $orderService->id)->get();
+
+        foreach ($printRequests as $pr) {
+            if ($pr->status === 'Pending' && empty($pr->tour_file_id)) {
+                $pr->delete();
+            } elseif ($pr->status !== 'Completed') {
+                $pr->update([
+                    'status' => 'Cancelled',
+                    'is_read' => true,
+                ]);
+            }
+        }
+    }
+
+    /**
+     * Attach an uploaded PDF TourFile to an active Design & Print PrintRequest.
+     */
+    public static function attachUploadedPdfToDesignAndPrintRequest(?Tour $tour, TourFile $tourFile): void
+    {
+        if (!$tour || $tourFile->type !== 'pdf' || !$tourFile->service_id) {
+            return;
+        }
+
+        $order = $tour->orders ?? ($tour->order_id ? Order::find($tour->order_id) : null);
+        if (!$order) {
+            return;
+        }
+
+        $orderService = OrderService::with('service')
+            ->where('order_id', $order->id)
+            ->where('service_id', $tourFile->service_id)
+            ->whereHas('service', function ($q) {
+                $q->whereRaw('LOWER(type) = ?', ['design_and_print']);
+            })
+            ->latest()
+            ->first();
+
+        if (!$orderService) {
+            return;
+        }
+
+        $printRequest = PrintRequest::where('order_service_id', $orderService->id)
+            ->whereNotIn('status', ['Completed', 'Cancelled'])
+            ->latest()
+            ->first();
+
+        if ($printRequest) {
+            $printRequest->update([
+                'tour_id' => $tour->uuid,
+                'tour_file_id' => $tourFile->uuid,
+            ]);
+        }
+    }
+
+    /**
      * Notify admin that a new print request has been submitted.
      */
     public static function notifyAdminNewPrintRequest(PrintRequest $printRequest, ?FeatureSheet $featureSheet = null): void
     {
         try {
-            $order = $featureSheet?->order ?? $printRequest->tour?->orders;
+            $printRequest->loadMissing(['order.agent', 'order.property', 'orderService.service', 'orderService.order.agent', 'orderService.order.property', 'tour.orders']);
+            $order = $featureSheet?->order ?? $printRequest->order ?? $printRequest->orderService?->order ?? $printRequest->tour?->orders;
             $agent = $order?->agent ?? \App\Models\Agent::where('uuid', $printRequest->agent_id)->first();
             $property = $order?->property ?? \App\Models\Property::where('uuid', $printRequest->property_id)->first();
             $orgId = $order?->organization_id ?? $agent?->organization_id ?? $printRequest->organization_id;
@@ -106,6 +267,11 @@ class PrintRequestController extends Controller
             $sheetMeta = self::resolvePrintRequestMeta($printRequest, $featureSheet, $address);
             $sheetLabel = $sheetMeta['sheet_name'];
 
+            $isNeedsDesign = !$featureSheet && empty($printRequest->tour_file_id) && !empty($printRequest->order_service_id);
+            $adminDescription = $isNeedsDesign
+                ? "{$agentName} booked {$sheetLabel} ({$printRequest->copies} copies) for {$address} — needs design & print."
+                : "{$agentName} requested {$printRequest->copies} copies of {$sheetLabel} ({$address}).";
+
             foreach ($adminUsers as $adminUser) {
                 // 1. In-app notification for Admin
                 try {
@@ -113,7 +279,7 @@ class PrintRequestController extends Controller
                         'source' => 'PrintRequest',
                         'source_id' => $printRequest->uuid,
                         'type' => 'print_request',
-                        'description' => "{$agentName} requested {$printRequest->copies} copies of {$sheetLabel} ({$address}).",
+                        'description' => $adminDescription,
                         'user_uuid' => $adminUser->uuid,
                         'agent_uuid' => $agent?->uuid,
                         'role' => 'admin',
@@ -124,8 +290,9 @@ class PrintRequestController extends Controller
                             'print_request_uuid' => $printRequest->uuid,
                             'feature_sheet_uuid' => $featureSheet?->uuid,
                             'tour_file_uuid' => $printRequest->tour_file_id,
-                            'order_id' => $order?->id ?? $featureSheet?->order_id,
-                            'order_uuid' => $order?->uuid ?? (string) ($featureSheet?->order_id ?? ''),
+                            'order_id' => $order?->id ?? $featureSheet?->order_id ?? $printRequest->order_id,
+                            'order_uuid' => $order?->uuid ?? (string) ($featureSheet?->order_id ?? $printRequest->order_id ?? ''),
+                            'order_service_uuid' => $printRequest->orderService?->uuid,
                             'property_address' => $address,
                             'copies' => $printRequest->copies,
                             'agent_name' => $agentName,
@@ -176,8 +343,9 @@ class PrintRequestController extends Controller
                             'print_request_uuid' => $printRequest->uuid,
                             'feature_sheet_uuid' => $featureSheet?->uuid,
                             'tour_file_uuid' => $printRequest->tour_file_id,
-                            'order_id' => $order?->id ?? $featureSheet?->order_id,
-                            'order_uuid' => $order?->uuid ?? (string) ($featureSheet?->order_id ?? ''),
+                            'order_id' => $order?->id ?? $featureSheet?->order_id ?? $printRequest->order_id,
+                            'order_uuid' => $order?->uuid ?? (string) ($featureSheet?->order_id ?? $printRequest->order_id ?? ''),
+                            'order_service_uuid' => $printRequest->orderService?->uuid,
                             'property_address' => $address,
                             'copies' => $printRequest->copies,
                         ]),
@@ -315,10 +483,10 @@ class PrintRequestController extends Controller
     {
         $fsUuid = $item->feature_sheet_id;
         $fsNumericId = $item->featureSheet?->id;
-        $order = $item->featureSheet?->order ?? $item->tour?->orders;
+        $order = $item->order ?? $item->orderService?->order ?? $item->featureSheet?->order ?? $item->tour?->orders;
 
-        $orderService = null;
-        if ($fsUuid || $fsNumericId) {
+        $orderService = $item->orderService;
+        if (!$orderService && ($fsUuid || $fsNumericId)) {
             $orderService = \App\Models\OrderService::where(function ($q) use ($fsUuid, $fsNumericId) {
                 if ($fsUuid) {
                     $q->where('feature_sheet_uuid', $fsUuid);
@@ -391,7 +559,17 @@ class PrintRequestController extends Controller
     public function index(Request $request)
     {
         $user = auth()->user();
-        $query = PrintRequest::with(['featureSheet.order', 'tourFile', 'agent', 'property', 'tour.orders']);
+        $query = PrintRequest::with([
+            'order',
+            'orderService.service',
+            'orderService.option',
+            'orderService.order',
+            'featureSheet.order',
+            'tourFile',
+            'agent',
+            'property',
+            'tour.orders',
+        ]);
 
         // Check if user is an agent or subaccount
         if ($user instanceof \App\Models\Agent) {
@@ -411,7 +589,7 @@ class PrintRequestController extends Controller
         // Attach actual invoice and payment status to each request
         $requests->transform(function ($item) use ($user) {
             [$invoice, $orderService] = $this->resolveInvoiceForRequest($item);
-            $order = $item->featureSheet?->order ?? $item->tour?->orders;
+            $order = $item->order ?? $item->orderService?->order ?? $item->featureSheet?->order ?? $item->tour?->orders;
 
             $paymentStatus = 'UNPAID';
             if ($invoice) {
@@ -428,9 +606,35 @@ class PrintRequestController extends Controller
                 $paymentStatus = 'PAID';
             }
 
+            if ($orderService) {
+                $orderService->loadMissing('service');
+            }
+
+            $serviceType = $orderService?->service?->type;
+            $serviceName = $orderService?->service?->name;
+            $isDesignAndPrint = strtolower((string) ($serviceType ?? '')) === 'design_and_print'
+                || (empty($item->feature_sheet_id) && (!empty($item->tour_file_id) || !empty($item->order_service_id)));
+
+            $designStage = null;
+            if ($isDesignAndPrint) {
+                if ($item->tourFile && $item->tourFile->is_agent_approved) {
+                    $designStage = 'approved_to_print';
+                } elseif ($item->tourFile) {
+                    $designStage = 'proof_uploaded';
+                } else {
+                    $designStage = 'needs_design';
+                }
+            }
+
             $item->payment_status = $paymentStatus;
             $item->order_uuid = $order?->uuid ?? $item->featureSheet?->order_id;
             $item->order_number = $order?->id ?? null;
+            $item->order_service_id = $item->order_service_id ?? $orderService?->id;
+            $item->order_service_uuid = $orderService?->uuid;
+            $item->service_name = $serviceName;
+            $item->service_type = $serviceType;
+            $item->request_type = $isDesignAndPrint ? 'design_and_print' : 'diy_feature_sheet';
+            $item->design_stage = $designStage;
             $item->order = $order;
             $item->invoice = $invoice;
             $item->invoice_uuid = $invoice?->uuid;
@@ -464,14 +668,14 @@ class PrintRequestController extends Controller
     public function getInvoice($uuid)
     {
         $user = auth()->user();
-        $printRequest = PrintRequest::with(['featureSheet.order', 'tourFile', 'agent', 'property', 'tour.orders'])->where('uuid', $uuid)->firstOrFail();
+        $printRequest = PrintRequest::with(['order', 'orderService.service', 'orderService.order', 'featureSheet.order', 'tourFile', 'agent', 'property', 'tour.orders'])->where('uuid', $uuid)->firstOrFail();
 
         if ($user instanceof \App\Models\Agent && $printRequest->agent_id !== $user->uuid) {
             return response()->json(['message' => 'Unauthorized'], 403);
         }
 
         [$invoice, $orderService] = $this->resolveInvoiceForRequest($printRequest);
-        $order = $printRequest->featureSheet?->order ?? $printRequest->tour?->orders;
+        $order = $printRequest->order ?? $printRequest->orderService?->order ?? $printRequest->featureSheet?->order ?? $printRequest->tour?->orders;
 
         $paymentStatus = 'UNPAID';
         if ($invoice && (in_array(strtolower($invoice->status), ['paid', 'refunded']) || ($invoice->total > 0 && $invoice->paid_amount >= $invoice->total))) {
@@ -506,7 +710,7 @@ class PrintRequestController extends Controller
                 return response()->json(['unread_count' => 0]);
             }
 
-            $agentRequests = PrintRequest::with(['featureSheet.order', 'tour.orders'])->where('agent_id', $agentUuid)->get();
+            $agentRequests = PrintRequest::with(['order', 'orderService.order', 'featureSheet.order', 'tour.orders'])->where('agent_id', $agentUuid)->get();
             $agentBadgeCount = 0;
 
             foreach ($agentRequests as $req) {
@@ -518,7 +722,7 @@ class PrintRequestController extends Controller
                 } elseif ($orderService && strtoupper($orderService->payment_status) === 'PAID') {
                     $isPaid = true;
                 } else {
-                    $order = $req->featureSheet?->order ?? $req->tour?->orders;
+                    $order = $req->order ?? $req->orderService?->order ?? $req->featureSheet?->order ?? $req->tour?->orders;
                     $isPaid = $order && ($order->payment_status === 'PAID' || $order->status === 'paid');
                 }
 
@@ -658,8 +862,9 @@ class PrintRequestController extends Controller
                 return;
             }
 
+            $printRequest->loadMissing(['order', 'orderService.service', 'orderService.order', 'tour.orders']);
             $featureSheet = $printRequest->featureSheet ?? ($printRequest->feature_sheet_id ? FeatureSheet::where('uuid', $printRequest->feature_sheet_id)->first() : null);
-            $order = $featureSheet?->order ?? $printRequest->tour?->orders;
+            $order = $featureSheet?->order ?? $printRequest->order ?? $printRequest->orderService?->order ?? $printRequest->tour?->orders;
             $property = $order?->property ?? $printRequest->property ?? \App\Models\Property::where('uuid', $printRequest->property_id)->first();
             $address = $order?->property_address ?? $property?->address ?? 'Property';
             $agentName = trim("{$agent->first_name} {$agent->last_name}") ?: ($agent->company_name ?: 'Agent');
@@ -746,6 +951,10 @@ class PrintRequestController extends Controller
             $sheetName = $sheetType ? "{$prettyTemplate} ({$sheetType})" : $prettyTemplate;
         } elseif ($sheetType) {
             $sheetName = $sheetType;
+        } elseif ($printRequest->orderService?->service?->name) {
+            $serviceName = $printRequest->orderService->service->name;
+            $sheetName = "{$serviceName} (Design & Print)";
+            $sheetType = 'Design & Print';
         } elseif (!empty($printRequest->tour_file_id)) {
             $sheetName = 'Uploaded PDF Sheet';
         } else {

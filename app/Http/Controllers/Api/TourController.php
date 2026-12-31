@@ -589,6 +589,14 @@ class TourController extends Controller
                         'is_complimentary' => $fileData['is_complimentary'] ?? false,
                         'is_hidden' => $fileData['is_hidden'] ?? false,
                     ]);
+
+                    if ($tourFile->type === 'pdf') {
+                        try {
+                            PrintRequestController::attachUploadedPdfToDesignAndPrintRequest($tour, $tourFile);
+                        } catch (\Throwable $prEx) {
+                            Log::warning('Failed attaching uploaded PDF to Design & Print PrintRequest: ' . $prEx->getMessage());
+                        }
+                    }
                     // $createdTourFiles[] = $tourFile;
                 }
             }
@@ -1198,22 +1206,38 @@ class TourController extends Controller
                             }
                             $copies = max(1, (int) ($copies ?: 1));
 
-                            $existingReq = PrintRequest::where('tour_file_id', $pdfFile->uuid)
-                                ->whereNotIn('status', ['Completed', 'Cancelled'])
-                                ->latest()
-                                ->first();
+                            $existingReq = null;
+                            if ($orderService) {
+                                $existingReq = PrintRequest::where('order_service_id', $orderService->id)
+                                    ->whereNotIn('status', ['Completed', 'Cancelled'])
+                                    ->latest()
+                                    ->first();
+                            }
+                            if (!$existingReq) {
+                                $existingReq = PrintRequest::where('tour_file_id', $pdfFile->uuid)
+                                    ->whereNotIn('status', ['Completed', 'Cancelled'])
+                                    ->latest()
+                                    ->first();
+                            }
 
                             if ($existingReq) {
                                 $existingReq->update([
+                                    'order_id' => $order->id,
+                                    'order_service_id' => $orderService?->id ?? $existingReq->order_service_id,
+                                    'tour_id' => $tour->uuid,
+                                    'tour_file_id' => $pdfFile->uuid,
                                     'copies' => $copies,
                                     'option_id' => $orderService?->option?->uuid ?? $existingReq->option_id,
                                     'amount' => $orderService?->amount ?? $orderService?->option?->amount ?? $existingReq->amount,
                                     'is_read' => false,
                                     'read_at' => null,
                                 ]);
+                                PrintRequestController::notifyAdminNewPrintRequest($existingReq, null);
                             } else {
                                 $printRequest = PrintRequest::create([
                                     'organization_id' => $order->organization_id,
+                                    'order_id' => $order->id,
+                                    'order_service_id' => $orderService?->id,
                                     'feature_sheet_id' => null,
                                     'tour_file_id' => $pdfFile->uuid,
                                     'agent_id' => $order->agent->uuid,
