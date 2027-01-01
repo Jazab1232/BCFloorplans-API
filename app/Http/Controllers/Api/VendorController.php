@@ -327,6 +327,7 @@ class VendorController extends Controller
             // Settings
             'settings.payment_per_km' => 'nullable|numeric|min:0',
             'settings.is_kilometers' => 'required|boolean',
+            'settings.travel_pay_mode' => 'sometimes|nullable|string|in:inherit,between_appointments,include_home',
             'settings.enable_service_area' => 'sometimes|boolean',
             'settings.force_service_area' => 'sometimes|boolean',
             'settings.next_booking_slot_only' => 'sometimes|boolean',
@@ -575,6 +576,7 @@ class VendorController extends Controller
                 'vendor_id' => $vendor->id,
                 'payment_per_km' => $data['settings']['payment_per_km'] ?? 0,
                 'is_kilometers' => $data['settings']['is_kilometers'],
+                'travel_pay_mode' => $data['settings']['travel_pay_mode'] ?? 'inherit',
                 'enable_service_area' => $data['settings']['enable_service_area'] ?? true,
                 'force_service_area' => $data['settings']['force_service_area'] ?? true,
                 'next_booking_slot_only' => $data['settings']['next_booking_slot_only'] ?? false,
@@ -886,6 +888,7 @@ class VendorController extends Controller
             'settings.uuid' => 'sometimes|exists:vendor_settings,uuid',
             'settings.payment_per_km' => 'sometimes|numeric|min:0',
             'settings.is_kilometers' => 'sometimes|boolean',
+            'settings.travel_pay_mode' => 'sometimes|nullable|string|in:inherit,between_appointments,include_home',
             'settings.enable_service_area' => 'sometimes|boolean',
             'settings.force_service_area' => 'sometimes|boolean',
             'settings.next_booking_slot_only' => 'sometimes|boolean',
@@ -1184,6 +1187,9 @@ class VendorController extends Controller
                 }
                 $settings->payment_per_km = $data['settings']['payment_per_km'] ?? $settings->payment_per_km;
                 $settings->is_kilometers = $data['settings']['is_kilometers'] ?? $settings->is_kilometers;
+                if (array_key_exists('travel_pay_mode', $data['settings']) && $data['settings']['travel_pay_mode'] !== null) {
+                    $settings->travel_pay_mode = $data['settings']['travel_pay_mode'];
+                }
                 $settings->enable_service_area = $data['settings']['enable_service_area'] ?? $settings->enable_service_area;
                 $settings->force_service_area = $data['settings']['force_service_area'] ?? $settings->force_service_area;
                 $settings->next_booking_slot_only = $data['settings']['next_booking_slot_only'] ?? $settings->next_booking_slot_only;

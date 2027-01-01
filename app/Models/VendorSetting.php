@@ -7,7 +7,7 @@ class VendorSetting extends Model
 {
     protected $fillable = [
         'uuid', 'vendor_id', 'payment_per_km', 
-        'enable_service_area', 'force_service_area', 'is_kilometers',
+        'enable_service_area', 'force_service_area', 'is_kilometers', 'travel_pay_mode',
         'next_booking_slot_only', 'restrict_home_commute', 'home_commute_minutes',
         'tax_enabled', 'tax_rate', 'tax_number',
         'tax_country', 'tax_type',
