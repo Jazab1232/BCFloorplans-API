@@ -521,6 +521,18 @@ class TourController extends Controller
                     }
                 }
                 if (isset($data['is_publish'])) {
+                    if ($data['is_publish'] && !(auth()->user() instanceof \App\Models\User)) {
+                        $eligibility = $order->getTourPublishEligibility();
+                        if (!$eligibility['can_publish']) {
+                            $names = collect($eligibility['unpaid_required_services'])->pluck('name')->filter()->implode(', ');
+                            return response()->json([
+                                'success' => false,
+                                'code' => 'REQUIRED_SERVICES_UNPAID',
+                                'message' => 'Please pay for the required services before publishing: ' . $names . '.',
+                                'unpaid_required_services' => $eligibility['unpaid_required_services'],
+                            ], 422);
+                        }
+                    }
                     $tour->is_publish = $data['is_publish'];
                 }
                 $tour->save();
@@ -545,11 +557,25 @@ class TourController extends Controller
                     ];
                 }
 
+                $shouldPublish = (bool) ($data['is_publish'] ?? false);
+                if ($shouldPublish && !(auth()->user() instanceof \App\Models\User)) {
+                    $eligibility = $order->getTourPublishEligibility();
+                    if (!$eligibility['can_publish']) {
+                        $names = collect($eligibility['unpaid_required_services'])->pluck('name')->filter()->implode(', ');
+                        return response()->json([
+                            'success' => false,
+                            'code' => 'REQUIRED_SERVICES_UNPAID',
+                            'message' => 'Please pay for the required services before publishing: ' . $names . '.',
+                            'unpaid_required_services' => $eligibility['unpaid_required_services'],
+                        ], 422);
+                    }
+                }
+
                 $tour = Tour::create([
                     'uuid' => Str::uuid()->toString(),
                     'order_id' => $order->id,
                     'slide_show' => $effectiveSlideShow,
-                    'is_publish' => $data['is_publish'] ?? false,
+                    'is_publish' => $shouldPublish,
                 ]);
             }
 
@@ -893,6 +919,19 @@ class TourController extends Controller
                 $tour->order_id = $order->id;
             }
             if ($request->filled('is_publish')) {
+                $targetOrder = $request->filled('order_id') ? ($order ?? null) : $tour->orders;
+                if ($data['is_publish'] && $targetOrder && !(auth()->user() instanceof \App\Models\User)) {
+                    $eligibility = $targetOrder->getTourPublishEligibility();
+                    if (!$eligibility['can_publish']) {
+                        $names = collect($eligibility['unpaid_required_services'])->pluck('name')->filter()->implode(', ');
+                        return response()->json([
+                            'success' => false,
+                            'code' => 'REQUIRED_SERVICES_UNPAID',
+                            'message' => 'Please pay for the required services before publishing: ' . $names . '.',
+                            'unpaid_required_services' => $eligibility['unpaid_required_services'],
+                        ], 422);
+                    }
+                }
                 $tour->is_publish = $data['is_publish'];
             }
 
@@ -1371,7 +1410,34 @@ class TourController extends Controller
                 return response()->json(['success' => false, 'message' => 'Unauthorized action.'], 403);
             }
 
-            $tour->is_publish = $data['is_publish'] ?? false;
+            $nextPublishState = (bool) ($data['is_publish'] ?? false);
+
+            // Enforce per-service payment check when publishing (admins can override; unpublishing is always allowed)
+            if ($nextPublishState && !($user instanceof \App\Models\User)) {
+                if (!$tour->orders) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Unable to verify payment status for this tour.',
+                    ], 422);
+                }
+
+                $eligibility = $tour->orders->getTourPublishEligibility();
+                if (!$eligibility['can_publish']) {
+                    $names = collect($eligibility['unpaid_required_services'])
+                        ->pluck('name')
+                        ->filter()
+                        ->implode(', ');
+
+                    return response()->json([
+                        'success' => false,
+                        'code' => 'REQUIRED_SERVICES_UNPAID',
+                        'message' => 'Please pay for the required services before publishing: ' . $names . '.',
+                        'unpaid_required_services' => $eligibility['unpaid_required_services'],
+                    ], 422);
+                }
+            }
+
+            $tour->is_publish = $nextPublishState;
             $tour->save();
 
             return response()->json([

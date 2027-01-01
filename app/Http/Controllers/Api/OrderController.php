@@ -2721,7 +2721,14 @@ private function processSlots($order, array $incomingSlots): array
                         if ($oldVendorId && $oldVendorId != $payload['vendor_id']) {
                             $oldVendor = \App\Models\Vendor::withoutGlobalScopes()->find($oldVendorId);
                             if ($oldVendor && $oldVendor->email) {
-                                app(\App\Services\EmailDispatchService::class)->dispatch('slot_cancelled', $existing, [
+                                $cancelledSlot = clone $existing;
+                                $cancelledSlot->date = $oldDate;
+                                $cancelledSlot->start_time = $oldStartTime;
+                                $cancelledSlot->end_time = $oldEndTime;
+                                $cancelledSlot->vendor_id = $oldVendorId;
+                                $cancelledSlot->setRelation('vendor', $oldVendor);
+
+                                app(\App\Services\EmailDispatchService::class)->dispatch('slot_cancelled', $cancelledSlot, [
                                     'recipients' => [[
                                         'email' => $oldVendor->email,
                                         'name' => trim($oldVendor->first_name . ' ' . $oldVendor->last_name),
@@ -6360,7 +6367,14 @@ private function createOrderNotification($order, array $changes)
                     if ($oldVendorId && $oldVendorId != $vendor->id) {
                         // Reassigned to a different vendor: cancel old vendor, book new vendor
                         if ($oldVendor && $oldVendor->email) {
-                            app(\App\Services\EmailDispatchService::class)->dispatch('slot_cancelled', $slot, [
+                            $cancelledSlot = clone $slot;
+                            $cancelledSlot->date = $oldDate;
+                            $cancelledSlot->start_time = $oldStartTime;
+                            $cancelledSlot->end_time = $oldEndTime;
+                            $cancelledSlot->vendor_id = $oldVendorId;
+                            $cancelledSlot->setRelation('vendor', $oldVendor);
+
+                            app(\App\Services\EmailDispatchService::class)->dispatch('slot_cancelled', $cancelledSlot, [
                                 'recipients' => [[
                                     'email' => $oldVendor->email,
                                     'name' => trim($oldVendor->first_name . ' ' . $oldVendor->last_name),

@@ -188,4 +188,93 @@ class Order extends Model
             return !$isInternal;
         }));
     }
+
+    /**
+     * Service types/categories exempt from blocking tour publish when unpaid.
+     * Staging and sheet/print services are not directly required for the public tour.
+     */
+    public function isServiceExemptFromTourPublish(OrderService $orderService): bool
+    {
+        $service = $orderService->service;
+        $svcType = strtolower(trim((string) ($service?->type ?? '')));
+        if (in_array($svcType, ['flyer', 'tabloid', 'design_and_print', 'staging'], true)) {
+            return true;
+        }
+
+        $categoryName = strtolower(trim((string) ($service?->category?->name ?? '')));
+        if ($categoryName !== '') {
+            if (
+                str_contains($categoryName, 'staging') ||
+                str_contains($categoryName, 'sheet') ||
+                str_contains($categoryName, 'print') ||
+                str_contains($categoryName, 'flyer') ||
+                str_contains($categoryName, 'tabloid')
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Determine whether this order's tour can be published based on payment status
+     * of all required (non-exempt, non-cancelled) services.
+     *
+     * @return array{can_publish: bool, unpaid_required_services: array<int, array<string, mixed>>}
+     */
+    public function getTourPublishEligibility(): array
+    {
+        if ((bool) $this->release_media_before_payment) {
+            return [
+                'can_publish' => true,
+                'unpaid_required_services' => [],
+            ];
+        }
+
+        $orderPaymentStatus = strtoupper(trim((string) ($this->payment_status ?? '')));
+        $isOrderPaid = $orderPaymentStatus === 'PAID';
+
+        $this->loadMissing('services.service.category');
+
+        $unpaidRequired = [];
+
+        foreach ($this->services as $orderService) {
+            $status = strtolower(trim((string) ($orderService->status ?? '')));
+            if (in_array($status, ['cancelled', 'canceled'], true)) {
+                continue;
+            }
+
+            if ($this->isServiceExemptFromTourPublish($orderService)) {
+                continue;
+            }
+
+            $mediaAccess = $orderService->media_access;
+            $servicePaymentStatus = strtoupper(trim((string) ($orderService->payment_status ?? '')));
+
+            $isRevoked = $mediaAccess === false;
+            $isRefunded = $servicePaymentStatus === 'REFUNDED';
+            $isReleased = $mediaAccess === true;
+            $isPaid = $servicePaymentStatus === 'PAID' || $isOrderPaid;
+
+            // Complimentary / $0 services should never block publishing unless explicitly revoked
+            $isFree = is_numeric($orderService->amount) && (float) $orderService->amount <= 0;
+
+            $isCleared = !$isRevoked && !$isRefunded && ($isPaid || $isReleased || $isFree);
+
+            if (!$isCleared) {
+                $unpaidRequired[] = [
+                    'uuid' => $orderService->uuid,
+                    'name' => $orderService->service?->name ?? 'Service',
+                    'category' => $orderService->service?->category?->name ?? null,
+                    'payment_status' => $servicePaymentStatus !== '' ? $servicePaymentStatus : 'UNPAID',
+                ];
+            }
+        }
+
+        return [
+            'can_publish' => count($unpaidRequired) === 0,
+            'unpaid_required_services' => $unpaidRequired,
+        ];
+    }
 }

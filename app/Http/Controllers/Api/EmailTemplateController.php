@@ -616,7 +616,9 @@ class EmailTemplateController extends Controller
 
         $serviceName = $orderService?->service?->name ?? $resolvedService?->name ?? $slot?->service?->name ?? ($request->query('service_name') ?? 'Service');
         $orderId = $order?->id ? (string)$order->id : ($request->query('order_id') ?? '1001');
-        $propAddr = $order ? ($order->property_address ?? ($order->property ? $order->property->address : 'Property Address')) : '123 Main Street, Vancouver, BC';
+        $propAddr = $order
+            ? ($order->property_address ?? ($order->property ? $order->property->address : 'Property Address'))
+            : ($request->query('property_address') ?? ($request->query('listing_address') ?? ''));
         $cancellationReason = $order?->cancellation_reason ?? ($request->query('cancellation_reason') ?? ($request->query('reason') ?? ''));
         $extraData = $request->query('data', []);
         if (empty($extraData) || !is_array($extraData)) {
