@@ -817,6 +817,7 @@ class QuickBooksService
 
             $mainInvoice = \App\Models\Invoice::with(['order.property', 'items.orderService.service', 'agent', 'order.organization'])
                 ->where('order_id', $invoice->order_id)
+                ->when($invoice->agent_id, fn ($q) => $q->where('agent_id', $invoice->agent_id))
                 ->when($shareOwnerAgentId, fn ($q) => $q->whereRaw('COALESCE(original_agent_id, agent_id) = ?', [$shareOwnerAgentId]))
                 ->where(function ($q) {
                     $q->where('notes', 'ilike', '%consolidated%')

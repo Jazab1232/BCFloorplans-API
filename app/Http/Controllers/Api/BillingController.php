@@ -274,6 +274,8 @@ class BillingController extends Controller
                     'service_id' => $service->service_id,
                     'order_service_uuid' => $service->uuid ?? null,
                     'service_name' => $service->service->name ?? 'Unknown',
+                    'service_type' => $service->service->type ?? null,
+                    'is_completed' => (bool) ($service->is_completed ?? false),
                     'original_amount' => $serviceBaseAmount,
                     'amount' => $serviceDiscountedAmount,
                     'discounted_amount' => $serviceDiscountedAmount,
@@ -327,6 +329,10 @@ class BillingController extends Controller
                     'discount_type' => $order->package->discount_type,
                 ] : ($order->meta['applied_package'] ?? null),
                 'status' => $orderStatus,
+                'has_transferred_invoices' => $rawInvoices->contains(fn($inv) => $inv->status !== 'void' && (!is_null($inv->original_agent_id) || !is_null($inv->transferred_at))),
+                'all_co_agent_invoices_transferred' => $isCoAgentOnOrder
+                    && $rawInvoices->contains(fn($inv) => $inv->status !== 'void' && (int) $inv->original_agent_id === (int) $user->id && (int) $inv->agent_id !== (int) $user->id)
+                    && $rawInvoices->filter(fn($inv) => $inv->status !== 'void' && (int) $inv->agent_id === (int) $user->id)->isEmpty(),
                 'created_at' => $order->created_at,
                 'slots' => $order->slots->map(fn($slot) => [
                     'service_id' => $slot->service_id,

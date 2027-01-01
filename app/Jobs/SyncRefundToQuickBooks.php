@@ -54,6 +54,7 @@ class SyncRefundToQuickBooks implements ShouldQueue
                 $mainInvoice = Invoice::with(['order.organization', 'agent', 'order.property'])
                     ->where('order_id', $invoice->order_id)
                     ->where('agent_type', 'primary')
+                    ->whereNull('original_agent_id')
                     ->where(function ($q) {
                         $q->whereNull('notes')
                           ->orWhere('notes', 'not ilike', '%service invoice%');

@@ -1938,10 +1938,11 @@ class Invoice extends Model
                 continue;
             }
 
-            // Determine multiplier (for split invoices; preserve original owner share after transfer)
+            // Determine multiplier (for split invoices; preserve original owner share after transfer, or 100% after full merge)
             $multiplier = 1.0;
+            $isMergedFullOrder = !empty($invoice->split_details['merged_full_order']);
             $shareOwnerAgentId = $invoice->original_agent_id ?? $invoice->agent_id;
-            if (!empty($invoice->split_details['splits'])) {
+            if (!$isMergedFullOrder && !empty($invoice->split_details['splits'])) {
                 foreach ($invoice->split_details['splits'] as $split) {
                     if ($split['agent_id'] == $shareOwnerAgentId) {
                         $multiplier = (float)$split['percentage'] / 100;

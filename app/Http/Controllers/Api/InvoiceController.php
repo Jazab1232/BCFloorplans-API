@@ -293,10 +293,46 @@ class InvoiceController extends Controller
                 'blocked_by_cancellation', $invoice->isBlockedByCancellation()
             ));
 
-            return response()->json([
+            $response = [
                 'success' => true,
                 'data'    => $invoices,
-            ]);
+            ];
+
+            // For a co-agent viewing an order, attach a lightweight transfer_summary
+            // without exposing transferred invoice details, amounts, or PDFs.
+            if ($isAgent && isset($order) && (int) $order->agent_id !== (int) $user->id) {
+                $transferredFromMeCount = Invoice::where('order_id', $order->id)
+                    ->where('original_agent_id', $user->id)
+                    ->whereNotNull('transferred_at')
+                    ->count();
+
+                if ($transferredFromMeCount > 0) {
+                    $activeOwnedInvoices = $invoices->filter(
+                        fn (Invoice $inv) => !in_array(strtolower((string) $inv->status), ['void', 'cancelled'], true)
+                    );
+                    $ownedOrderServiceIds = $activeOwnedInvoices
+                        ->flatMap(fn (Invoice $inv) => $inv->items->where('is_extra', false)->pluck('order_service_id'))
+                        ->filter()
+                        ->unique()
+                        ->values()
+                        ->all();
+                    $ownedServiceIds = $activeOwnedInvoices
+                        ->flatMap(fn (Invoice $inv) => $inv->items->where('is_extra', false)->map(fn ($it) => $it->orderService?->service_id))
+                        ->filter()
+                        ->unique()
+                        ->values()
+                        ->all();
+
+                    $response['transfer_summary'] = [
+                        'has_transferred'         => true,
+                        'all_transferred'         => $activeOwnedInvoices->isEmpty(),
+                        'owned_order_service_ids' => $ownedOrderServiceIds,
+                        'owned_service_ids'       => $ownedServiceIds,
+                    ];
+                }
+            }
+
+            return response()->json($response);
         } catch (\Throwable $e) {
             Log::error('InvoiceController@index error: ' . $e->getMessage());
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
@@ -1271,8 +1307,16 @@ class InvoiceController extends Controller
     }
 
     /**
-     * Transfer ownership of an unpaid co-agent invoice (and its linked unpaid service invoices)
-     * to the order's primary/main agent. Once paid, QuickBooks syncs it under the main agent.
+     * Transfer ownership of unpaid co-agent invoice(s) to the order's primary/main agent.
+     *
+     * Modes:
+     * - full_merge (Case #2): Neither agent paid yet -> merge co-agent share into main agent's
+     *   main + service invoices (100%), void co-agent unpaid invoices for audit/history.
+     * - partial_merge (Case #3A): Co-agent paid some services, main agent paid $0 -> merge
+     *   unpaid co-agent shares into main agent's invoices, trim unpaid lines off co-agent's
+     *   main invoice so it becomes paid ($0 due), void unpaid co-agent service invoices.
+     * - separate_transfer (Case #3B): Main agent already paid/synced -> keep transferred unpaid
+     *   invoice(s) separate under the main agent without touching already-paid invoices.
      */
     public function transferToPrimary(Request $request, string $uuid): JsonResponse
     {
@@ -1310,14 +1354,15 @@ class InvoiceController extends Controller
             }
 
             $status = strtolower((string) $invoice->status);
-            if (!in_array($status, ['draft', 'issued'], true) || (float) $invoice->paid_amount > 0) {
+            $isPartiallyPaidMain = $status === 'partially_paid' && $this->isConsolidatedInvoiceRow($invoice);
+            if (!$isPartiallyPaidMain && (!in_array($status, ['draft', 'issued'], true) || (float) $invoice->paid_amount > 0)) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Only unpaid invoices (draft or issued) can be transferred to the main agent.',
+                    'message' => 'Only unpaid invoices (or a partially paid co-agent main invoice with unpaid services) can be transferred.',
                 ], 422);
             }
 
-            if (!empty($invoice->quickbooks_invoice_id)) {
+            if (!$isPartiallyPaidMain && !empty($invoice->quickbooks_invoice_id)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'This invoice is already synced to QuickBooks under the co-agent and cannot be transferred directly.',
@@ -1339,6 +1384,15 @@ class InvoiceController extends Controller
             $now = now();
 
             $transferredUuids = [];
+            $transferMode = 'separate_transfer';
+            $coAgentMainToResyncQbId = null;
+
+            $auditLine = "Transferred from {$oldAgentName} to {$primaryAgentName} on " . $now->format('Y-m-d');
+            $mergeAuditLine = "Transferred & merged from {$oldAgentName} on " . $now->format('Y-m-d');
+            if ($reason) {
+                $auditLine .= " (Reason: {$reason})";
+                $mergeAuditLine .= " (Reason: {$reason})";
+            }
 
             DB::transaction(function () use (
                 $order,
@@ -1349,8 +1403,362 @@ class InvoiceController extends Controller
                 $reason,
                 $admin,
                 $now,
-                &$transferredUuids
+                $auditLine,
+                $mergeAuditLine,
+                &$transferredUuids,
+                &$transferMode,
+                &$coAgentMainToResyncQbId
             ) {
+                $coAgentActiveInvoices = Invoice::with('items')
+                    ->where('order_id', $order->id)
+                    ->where('agent_id', $oldAgentId)
+                    ->whereIn('agent_type', ['co-agent', 'co_agent'])
+                    ->whereNotIn('status', ['void', 'cancelled'])
+                    ->lockForUpdate()
+                    ->get();
+
+                $coAgentMainInvoice = $coAgentActiveInvoices->first(fn (Invoice $inv) => $this->isConsolidatedInvoiceRow($inv));
+                $coAgentServiceInvoices = $coAgentActiveInvoices->reject(fn (Invoice $inv) => $this->isConsolidatedInvoiceRow($inv));
+
+                $coAgentUnpaidServiceInvoices = $coAgentServiceInvoices->filter(function (Invoice $inv) {
+                    $st = strtolower((string) $inv->status);
+                    return in_array($st, ['draft', 'issued'], true)
+                        && (float) $inv->paid_amount <= 0
+                        && empty($inv->quickbooks_invoice_id);
+                })->values();
+
+                $coAgentPaidServiceInvoices = $coAgentServiceInvoices->filter(function (Invoice $inv) {
+                    $st = strtolower((string) $inv->status);
+                    return in_array($st, ['paid', 'partially_paid'], true)
+                        || (float) $inv->paid_amount > 0
+                        || !empty($inv->quickbooks_invoice_id);
+                })->values();
+
+                if ($coAgentUnpaidServiceInvoices->isEmpty() && (!$coAgentMainInvoice || !in_array(strtolower((string) $coAgentMainInvoice->status), ['draft', 'issued'], true) || (float) $coAgentMainInvoice->paid_amount > 0)) {
+                    throw new \RuntimeException('No unpaid co-agent invoices are available to transfer.');
+                }
+
+                // Load primary agent's original (non-transferred) active invoices
+                $primaryOriginals = Invoice::with('items')
+                    ->where('order_id', $order->id)
+                    ->where('agent_id', $primaryAgentId)
+                    ->where('agent_type', 'primary')
+                    ->whereNull('original_agent_id')
+                    ->whereNotIn('status', ['void', 'cancelled'])
+                    ->lockForUpdate()
+                    ->get();
+
+                $primaryMainInvoice = $primaryOriginals->first(fn (Invoice $inv) => $this->isConsolidatedInvoiceRow($inv));
+                $primaryServiceInvoices = $primaryOriginals->reject(fn (Invoice $inv) => $this->isConsolidatedInvoiceRow($inv));
+                $primaryHasAnyPayment = $primaryOriginals->contains(function (Invoice $inv) {
+                    $st = strtolower((string) $inv->status);
+                    return in_array($st, ['paid', 'partially_paid'], true)
+                        || (float) $inv->paid_amount > 0
+                        || !empty($inv->quickbooks_invoice_id);
+                });
+
+                // MERGE MODE: Case #2 (full_merge) or Case #3A (partial_merge)
+                if (!$primaryHasAnyPayment && $primaryMainInvoice) {
+                    $isFullMerge = $coAgentPaidServiceInvoices->isEmpty();
+                    $transferMode = $isFullMerge ? 'full_merge' : 'partial_merge';
+                    $transferredOrderServiceIds = [];
+
+                    foreach ($coAgentUnpaidServiceInvoices as $coSvcInv) {
+                        $coItems = $coSvcInv->items->where('is_extra', false);
+                        $osIds = $coItems->pluck('order_service_id')->filter()->values()->all();
+                        $transferredOrderServiceIds = array_merge($transferredOrderServiceIds, $osIds);
+
+                        // Find matching primary unpaid service invoice
+                        $matchingPrimarySvcInv = $primaryServiceInvoices->first(function (Invoice $pInv) use ($osIds) {
+                            return $pInv->items->where('is_extra', false)
+                                ->pluck('order_service_id')
+                                ->intersect($osIds)
+                                ->isNotEmpty();
+                        });
+
+                        foreach ($coItems as $coItem) {
+                            $auditMeta = [
+                                'merged_from_invoice_id' => $coSvcInv->id,
+                                'merged_from_invoice_number' => $coSvcInv->invoice_number,
+                                'transferred_from_agent_id' => $oldAgentId,
+                                'transferred_from_agent_name' => $oldAgentName,
+                                'transferred_at' => $now->toIso8601String(),
+                            ];
+
+                            // 1. Merge into matching primary service invoice
+                            if ($matchingPrimarySvcInv) {
+                                $pItem = $matchingPrimarySvcInv->items
+                                    ->where('is_extra', false)
+                                    ->firstWhere('order_service_id', $coItem->order_service_id);
+                                if ($pItem) {
+                                    $newAmount = round((float) $pItem->amount + (float) $coItem->amount, 2);
+                                    $newUnit = round((float) $pItem->unit_price + (float) $coItem->unit_price, 2);
+                                    $cleanDesc = $this->stripSplitPercentSuffix((string) $pItem->description);
+                                    $existingMeta = is_array($pItem->meta) ? $pItem->meta : [];
+                                    $pItem->update([
+                                        'description' => $cleanDesc,
+                                        'unit_price' => $newUnit,
+                                        'amount' => $newAmount,
+                                        'meta' => array_merge($existingMeta, $auditMeta),
+                                    ]);
+                                } else {
+                                    InvoiceItem::create([
+                                        'invoice_id' => $matchingPrimarySvcInv->id,
+                                        'order_service_id' => $coItem->order_service_id,
+                                        'description' => $this->stripSplitPercentSuffix((string) $coItem->description),
+                                        'quantity' => $coItem->quantity,
+                                        'unit_price' => $coItem->unit_price,
+                                        'amount' => $coItem->amount,
+                                        'is_extra' => false,
+                                        'gst_enabled' => $coItem->gst_enabled ?? true,
+                                        'pst_enabled' => $coItem->pst_enabled ?? false,
+                                        'meta' => $auditMeta,
+                                    ]);
+                                }
+                            }
+
+                            // 2. Merge into primary main (consolidated) invoice
+                            $pmItem = $primaryMainInvoice->items
+                                ->where('is_extra', false)
+                                ->firstWhere('order_service_id', $coItem->order_service_id);
+                            if ($pmItem) {
+                                $newAmount = round((float) $pmItem->amount + (float) $coItem->amount, 2);
+                                $newUnit = round((float) $pmItem->unit_price + (float) $coItem->unit_price, 2);
+                                $cleanDesc = $this->stripSplitPercentSuffix((string) $pmItem->description);
+                                $existingMeta = is_array($pmItem->meta) ? $pmItem->meta : [];
+                                $pmItem->update([
+                                    'description' => $cleanDesc,
+                                    'unit_price' => $newUnit,
+                                    'amount' => $newAmount,
+                                    'meta' => array_merge($existingMeta, $auditMeta),
+                                ]);
+                            } else {
+                                InvoiceItem::create([
+                                    'invoice_id' => $primaryMainInvoice->id,
+                                    'order_service_id' => $coItem->order_service_id,
+                                    'description' => $this->stripSplitPercentSuffix((string) $coItem->description),
+                                    'quantity' => $coItem->quantity,
+                                    'unit_price' => $coItem->unit_price,
+                                    'amount' => $coItem->amount,
+                                    'is_extra' => false,
+                                    'gst_enabled' => $coItem->gst_enabled ?? true,
+                                    'pst_enabled' => $coItem->pst_enabled ?? false,
+                                    'meta' => $auditMeta,
+                                ]);
+                            }
+                        }
+
+                        if ($matchingPrimarySvcInv) {
+                            $pSvcNotes = trim((string) ($matchingPrimarySvcInv->notes ?? ''));
+                            $pSvcSplitDetails = is_array($matchingPrimarySvcInv->split_details) ? $matchingPrimarySvcInv->split_details : [];
+                            $pSvcMergedFrom = is_array($pSvcSplitDetails['merged_from'] ?? null) ? $pSvcSplitDetails['merged_from'] : [];
+                            $pSvcMergedFrom[] = [
+                                'agent_id' => $oldAgentId,
+                                'agent_name' => $oldAgentName,
+                                'mode' => $transferMode,
+                                'merged_from_invoice_id' => $coSvcInv->id,
+                                'merged_from_invoice_number' => $coSvcInv->invoice_number,
+                                'transferred_at' => $now->toIso8601String(),
+                                'reason' => $reason,
+                            ];
+                            $pSvcSplitDetails['merged_from'] = $pSvcMergedFrom;
+                            // Keep merged primary service invoice at 100% during future syncOrderInvoices() runs
+                            $pSvcSplitDetails['merged_full_order'] = true;
+
+                            $matchingPrimarySvcInv->update([
+                                'split_details' => $pSvcSplitDetails,
+                                'notes' => $pSvcNotes !== '' ? "{$pSvcNotes} | {$mergeAuditLine}" : $mergeAuditLine,
+                            ]);
+                            $matchingPrimarySvcInv->fresh(['items'])->recalculateTotals();
+                        }
+
+                        // Void the transferred co-agent service invoice (preserve audit trail)
+                        $coSvcNotes = trim((string) ($coSvcInv->notes ?? ''));
+                        $coSvcInv->update([
+                            'original_agent_id' => $coSvcInv->original_agent_id ?? $oldAgentId,
+                            'status'            => 'void',
+                            'transferred_at'    => $now,
+                            'transferred_by'    => $admin->id,
+                            'transfer_reason'   => $reason,
+                            'notes'             => $coSvcNotes !== '' ? "{$coSvcNotes} | {$auditLine} (Merged into {$primaryMainInvoice->invoice_number})" : "{$auditLine} (Merged into {$primaryMainInvoice->invoice_number})",
+                        ]);
+                        $transferredUuids[] = $coSvcInv->uuid;
+                    }
+
+                    // Update primary main invoice split_details & audit note
+                    $pSplitDetails = is_array($primaryMainInvoice->split_details) ? $primaryMainInvoice->split_details : [];
+                    $mergedFrom = is_array($pSplitDetails['merged_from'] ?? null) ? $pSplitDetails['merged_from'] : [];
+                    $mergedFrom[] = [
+                        'agent_id' => $oldAgentId,
+                        'agent_name' => $oldAgentName,
+                        'mode' => $transferMode,
+                        'transferred_order_service_ids' => array_values(array_unique($transferredOrderServiceIds)),
+                        'transferred_at' => $now->toIso8601String(),
+                        'reason' => $reason,
+                    ];
+                    $pSplitDetails['merged_from'] = $mergedFrom;
+                    if ($isFullMerge) {
+                        $pSplitDetails['merged_full_order'] = true;
+                    }
+
+                    $pmNotes = trim((string) ($primaryMainInvoice->notes ?? ''));
+                    $primaryMainInvoice->update([
+                        'split_details' => $pSplitDetails,
+                        'notes' => $pmNotes !== '' ? "{$pmNotes} | {$mergeAuditLine}" : $mergeAuditLine,
+                    ]);
+                    $primaryMainInvoice->fresh(['items'])->recalculateTotals();
+
+                    // Handle co-agent main invoice (including proportional global discount lines)
+                    if ($coAgentMainInvoice) {
+                        $uniqueTransferredOsIds = array_values(array_unique($transferredOrderServiceIds));
+                        $coMainItems = $coAgentMainInvoice->items;
+                        $globalDiscountLines = $coMainItems->filter(
+                            fn ($it) => (float) $it->amount < 0 && empty($it->order_service_id)
+                        );
+
+                        if ($globalDiscountLines->isNotEmpty()) {
+                            if ($isFullMerge) {
+                                $discountRatio = 1.0;
+                            } else {
+                                $totalPositive = (float) $coMainItems
+                                    ->where('is_extra', false)
+                                    ->where('amount', '>', 0)
+                                    ->sum('amount');
+                                $transferredPositive = (float) $coMainItems
+                                    ->where('is_extra', false)
+                                    ->whereIn('order_service_id', $uniqueTransferredOsIds)
+                                    ->where('amount', '>', 0)
+                                    ->sum('amount');
+                                $discountRatio = $totalPositive > 0
+                                    ? min(1.0, $transferredPositive / $totalPositive)
+                                    : 0.0;
+                            }
+
+                            if ($discountRatio > 0) {
+                                $primaryGlobalDiscounts = $primaryMainInvoice->fresh(['items'])->items->filter(
+                                    fn ($it) => (float) $it->amount < 0 && empty($it->order_service_id)
+                                );
+
+                                foreach ($globalDiscountLines as $coDisc) {
+                                    $origDiscAmt = (float) $coDisc->amount; // negative
+                                    $movedDiscAmt = round($origDiscAmt * $discountRatio, 2);
+                                    $remainingDiscAmt = round($origDiscAmt - $movedDiscAmt, 2);
+
+                                    if (abs($movedDiscAmt) >= 0.01) {
+                                        $cleanDiscDesc = $this->stripSplitPercentSuffix((string) $coDisc->description);
+                                        $matchingPrimDisc = $primaryGlobalDiscounts->first(
+                                            fn ($pd) => strcasecmp(
+                                                $this->stripSplitPercentSuffix((string) $pd->description),
+                                                $cleanDiscDesc
+                                            ) === 0
+                                        );
+
+                                        if ($matchingPrimDisc) {
+                                            $oldPrimDiscAmt = (float) $matchingPrimDisc->amount;
+                                            $newPrimDiscAmt = round($oldPrimDiscAmt + $movedDiscAmt, 2);
+                                            $primMeta = is_array($matchingPrimDisc->meta) ? $matchingPrimDisc->meta : [];
+                                            if (abs($oldPrimDiscAmt) >= 0.01) {
+                                                $scale = $newPrimDiscAmt / $oldPrimDiscAmt;
+                                                if (isset($primMeta['gst_applicable_amount'])) {
+                                                    $primMeta['gst_applicable_amount'] = round((float) $primMeta['gst_applicable_amount'] * $scale, 2);
+                                                }
+                                                if (isset($primMeta['pst_applicable_amount'])) {
+                                                    $primMeta['pst_applicable_amount'] = round((float) $primMeta['pst_applicable_amount'] * $scale, 2);
+                                                }
+                                            } else {
+                                                unset($primMeta['gst_applicable_amount'], $primMeta['pst_applicable_amount']);
+                                            }
+                                            $matchingPrimDisc->update([
+                                                'description' => $cleanDiscDesc,
+                                                'unit_price' => $newPrimDiscAmt,
+                                                'amount' => $newPrimDiscAmt,
+                                                'meta' => $primMeta,
+                                            ]);
+                                        } else {
+                                            InvoiceItem::create([
+                                                'invoice_id' => $primaryMainInvoice->id,
+                                                'order_service_id' => null,
+                                                'description' => $cleanDiscDesc,
+                                                'quantity' => 1,
+                                                'unit_price' => $movedDiscAmt,
+                                                'amount' => $movedDiscAmt,
+                                                'is_extra' => false,
+                                                'gst_enabled' => $coDisc->gst_enabled ?? true,
+                                                'pst_enabled' => $coDisc->pst_enabled ?? false,
+                                                'meta' => [
+                                                    'transferred_from_agent_id' => $oldAgentId,
+                                                    'transferred_from_agent_name' => $oldAgentName,
+                                                    'merged_from_invoice_id' => $coAgentMainInvoice->id,
+                                                    'transferred_at' => $now->toIso8601String(),
+                                                ],
+                                            ]);
+                                        }
+
+                                        if (!$isFullMerge) {
+                                            if (abs($remainingDiscAmt) < 0.01) {
+                                                $coDisc->delete();
+                                            } else {
+                                                $coMeta = is_array($coDisc->meta) ? $coDisc->meta : [];
+                                                if (abs($origDiscAmt) >= 0.01) {
+                                                    $coScale = $remainingDiscAmt / $origDiscAmt;
+                                                    if (isset($coMeta['gst_applicable_amount'])) {
+                                                        $coMeta['gst_applicable_amount'] = round((float) $coMeta['gst_applicable_amount'] * $coScale, 2);
+                                                    }
+                                                    if (isset($coMeta['pst_applicable_amount'])) {
+                                                        $coMeta['pst_applicable_amount'] = round((float) $coMeta['pst_applicable_amount'] * $coScale, 2);
+                                                    }
+                                                } else {
+                                                    unset($coMeta['gst_applicable_amount'], $coMeta['pst_applicable_amount']);
+                                                }
+                                                $coDisc->update([
+                                                    'unit_price' => $remainingDiscAmt,
+                                                    'amount' => $remainingDiscAmt,
+                                                    'meta' => $coMeta,
+                                                ]);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Recompute primary main invoice after moving discount share
+                                $primaryMainInvoice->fresh(['items'])->recalculateTotals();
+                            }
+                        }
+
+                        if ($isFullMerge) {
+                            $cmNotes = trim((string) ($coAgentMainInvoice->notes ?? ''));
+                            $coAgentMainInvoice->update([
+                                'original_agent_id' => $coAgentMainInvoice->original_agent_id ?? $oldAgentId,
+                                'status'            => 'void',
+                                'transferred_at'    => $now,
+                                'transferred_by'    => $admin->id,
+                                'transfer_reason'   => $reason,
+                                'notes'             => $cmNotes !== '' ? "{$cmNotes} | {$auditLine} (Merged into {$primaryMainInvoice->invoice_number})" : "{$auditLine} (Merged into {$primaryMainInvoice->invoice_number})",
+                            ]);
+                            $transferredUuids[] = $coAgentMainInvoice->uuid;
+                        } else {
+                            // Case #3A: Trim unpaid transferred lines off co-agent main invoice so it closes cleanly as PAID
+                            if (!empty($uniqueTransferredOsIds)) {
+                                InvoiceItem::where('invoice_id', $coAgentMainInvoice->id)
+                                    ->whereIn('order_service_id', $uniqueTransferredOsIds)
+                                    ->delete();
+                            }
+                            $cmNotes = trim((string) ($coAgentMainInvoice->notes ?? ''));
+                            $coAgentMainInvoice->update([
+                                'notes' => $cmNotes !== '' ? "{$cmNotes} | Unpaid services transferred to {$primaryAgentName} on " . $now->format('Y-m-d') : "Unpaid services transferred to {$primaryAgentName} on " . $now->format('Y-m-d'),
+                            ]);
+                            $coAgentMainInvoice->fresh(['items'])->recalculateTotals();
+                            if (!empty($coAgentMainInvoice->quickbooks_invoice_id)) {
+                                $coAgentMainToResyncQbId = $coAgentMainInvoice->id;
+                            }
+                        }
+                    }
+
+                    Invoice::syncOrderStatus($order);
+                    return;
+                }
+
+                // CASE #3B FALLBACK: Main agent already paid/synced -> separate transferred invoice(s)
                 $invoicesToTransfer = Invoice::where('order_id', $order->id)
                     ->where('agent_id', $oldAgentId)
                     ->whereIn('agent_type', ['co-agent', 'co_agent'])
@@ -1359,11 +1767,6 @@ class InvoiceController extends Controller
                     ->whereNull('quickbooks_invoice_id')
                     ->lockForUpdate()
                     ->get();
-
-                $auditLine = "Transferred from {$oldAgentName} to {$primaryAgentName} on " . $now->format('Y-m-d');
-                if ($reason) {
-                    $auditLine .= " (Reason: {$reason})";
-                }
 
                 foreach ($invoicesToTransfer as $inv) {
                     $existingNotes = trim((string) ($inv->notes ?? ''));
@@ -1385,6 +1788,10 @@ class InvoiceController extends Controller
                 }
             });
 
+            if ($coAgentMainToResyncQbId) {
+                \App\Jobs\SyncInvoiceToQuickBooks::dispatch($coAgentMainToResyncQbId);
+            }
+
             $count = count($transferredUuids);
             $freshInvoice = $invoice->fresh([
                 'order:id,uuid,property_id,order_status,payment_status,amount,created_at',
@@ -1399,11 +1806,18 @@ class InvoiceController extends Controller
                 'payments:id,uuid,invoice_id,amount,status,paid_at,stripe_receipt_url,payment_method',
             ]);
 
-            return response()->json([
-                'success' => true,
-                'message' => $count === 1
+            $message = match ($transferMode) {
+                'full_merge' => "All unpaid invoices from {$oldAgentName} were transferred and merged into {$primaryAgentName}'s main invoice.",
+                'partial_merge' => "Unpaid services from {$oldAgentName} were transferred and merged into {$primaryAgentName}'s invoice. {$oldAgentName}'s paid share remains closed separately.",
+                default => $count === 1
                     ? "Invoice transferred from {$oldAgentName} to {$primaryAgentName}."
                     : "{$count} invoices transferred from {$oldAgentName} to {$primaryAgentName}.",
+            };
+
+            return response()->json([
+                'success' => true,
+                'message' => $message,
+                'transfer_mode' => $transferMode,
                 'data' => $freshInvoice,
                 'transferred_count' => $count,
                 'transferred_invoice_uuids' => $transferredUuids,
@@ -1412,6 +1826,24 @@ class InvoiceController extends Controller
             Log::error('InvoiceController@transferToPrimary error: ' . $e->getMessage());
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }
+    }
+
+    private function isConsolidatedInvoiceRow(Invoice $invoice): bool
+    {
+        $notes = strtolower((string) ($invoice->notes ?? ''));
+        if (str_contains($notes, 'consolidated') || str_contains($notes, 'add-on service invoice')) {
+            return true;
+        }
+        if (str_contains($notes, 'service invoice')) {
+            return false;
+        }
+        $distinctSvcs = $invoice->items->where('is_extra', false)->pluck('order_service_id')->filter()->unique();
+        return $distinctSvcs->count() > 1;
+    }
+
+    private function stripSplitPercentSuffix(string $description): string
+    {
+        return trim((string) preg_replace('/\s*\(\s*\d+(?:\.\d+)?%\s*\)\s*$/', '', $description));
     }
 
     public function refund(Request $request, string $uuid): JsonResponse
